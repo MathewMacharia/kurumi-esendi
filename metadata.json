@@ -1,0 +1,9 @@
+{
+  "name": "Kurumi Esendi Advocates",
+  "description": "AI-Powered Law Firm Management System for Kurumi Esendi Advocates.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

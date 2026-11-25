@@ -1,0 +1,63 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Outfit", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  
+  --color-brand-blue: #0A192F;
+  --color-brand-teal: #172A45;
+  --color-brand-gold: #C5A059;
+  --color-brand-gold-light: #E2C28A;
+}
+
+@layer utilities {
+  /* Scrollbar hide helper for dashboard widgets */
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  
+  /* Glassmorphism visual helper */
+  .glass {
+    background: rgba(10, 25, 47, 0.7);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(197, 160, 89, 0.2);
+  }
+}
+
+/* Custom styles for professional smooth animations */
+.animate-fade-in {
+  animation: fadeIn 0.4s ease-out forwards;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes redAlertBlink {
+  0%, 100% {
+    background-color: #dc2626;
+    border-color: #fecaca;
+    box-shadow: 0 6px 24px rgba(220, 38, 38, 0.72);
+  }
+  50% {
+    background-color: #7f1d1d;
+    border-color: #f87171;
+    box-shadow: 0 2px 10px rgba(127, 29, 29, 0.55);
+  }
+}
+
+.animate-red-alert-blink {
+  animation: redAlertBlink 0.95s ease-in-out infinite;
+}
