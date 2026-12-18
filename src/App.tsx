@@ -59,8 +59,10 @@ import {
   Check,
   CheckCheck
 } from 'lucide-react';
-import { User, UserRole, Case, Task, Document, CalendarEvent, ScheduleAlert, Invoice, AuditLog, SecureMessage, EmailNotification, LeaveRequest, LeaveType, LeaveStatus, ClientProfile, ClientDocument, ClientDocumentType, FirmSettings, StampPreset } from './types';
+import { User, UserRole, Case, Task, Document, CalendarEvent, ScheduleAlert, Invoice, AuditLog, SecureMessage, EmailNotification, LeaveRequest, LeaveType, LeaveStatus, ClientProfile, ClientDocument, ClientDocumentType, FirmSettings, StampPreset, ModuleKey, RolePermissions } from './types';
+import { canAccessModule, normalizeRolePermissions } from './permissions';
 import { DocumentSignerModal } from './components/DocumentSignerModal';
+import StaffAccessManager from './components/StaffAccessManager';
 
 const formatRoleLabel = (role?: string) => {
   if (!role) return "";
@@ -71,16 +73,22 @@ const formatRoleLabel = (role?: string) => {
 
 export default function App() {
   // Authentication states
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    try {
+      const raw = localStorage.getItem('kea_current_user');
+      return raw ? JSON.parse(raw) as User : null;
+    } catch {
+      return null;
+    }
+  });
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
-  const [mfaModalOpen, setMfaModalOpen] = useState(false);
-  const [mfaCode, setMfaCode] = useState('');
   const [loginError, setLoginError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
   // System states populated from APIs
   const [users, setUsers] = useState<User[]>([]);
+  const [rolePermissions, setRolePermissions] = useState<RolePermissions>({});
   const [cases, setCases] = useState<Case[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [documents, setDocuments] = useState<Document[]>([]);
@@ -227,7 +235,7 @@ export default function App() {
   });
 
   // UI State
-  const [activeTab, setActiveTab ] = useState<'dashboard' | 'cases' | 'agreements' | 'clients' | 'documents' | 'billing' | 'calendar' | 'ai' | 'messenger' | 'audit' | 'settings' | 'memos' | 'performance'>('dashboard');
+  const [activeTab, setActiveTab ] = useState<'dashboard' | 'cases' | 'agreements' | 'clients' | 'documents' | 'billing' | 'calendar' | 'ai' | 'messenger' | 'audit' | 'settings' | 'memos' | 'performance' | 'leaves' | 'staff'>('dashboard');
   
   // Staff Performance & Tasks Module states
   const [performanceSearchQuery, setPerformanceSearchQuery] = useState<string>("");
@@ -434,7 +442,8 @@ export default function App() {
         resClientDocs,
         resEmailNotifs,
         resScheduleAlerts,
-        resGoogle
+        resGoogle,
+        resPermissions
       ] = await Promise.all([
         safeFetchJson<User[]>('/api/users'),
         safeFetchJson<Case[]>('/api/cases', { headers: h }),
@@ -451,10 +460,12 @@ export default function App() {
         safeFetchJson<ClientDocument[]>('/api/client-documents', { headers: h }),
         safeFetchJson<EmailNotification[]>('/api/email-notifications', { headers: h }),
         safeFetchJson<ScheduleAlert[]>('/api/schedule-alerts', { headers: h }),
-        safeFetchJson<any>('/api/google/settings', { headers: h })
+        safeFetchJson<any>('/api/google/settings', { headers: h }),
+        safeFetchJson<RolePermissions>('/api/role-permissions', { headers: h })
       ]);
 
       if (resUsers.ok) setUsers(Array.isArray(resUsers.data) ? resUsers.data : []);
+      if (resPermissions.ok && resPermissions.data) setRolePermissions(normalizeRolePermissions(resPermissions.data));
       if (resCases.ok) setCases(Array.isArray(resCases.data) ? resCases.data : []);
       if (resTasks.ok) {
         const nextTasks = Array.isArray(resTasks.data) ? resTasks.data : [];
@@ -585,44 +596,13 @@ export default function App() {
         throw new Error(data.error || "Login credentials authentication failed.");
       }
 
-      if (data.mfaRequired) {
-        setMfaModalOpen(true);
-        // Temporarily store user ID in temporary location to verify
-        (window as any).__tempUserId = data.user.id;
-      } else {
-        setCurrentUser(data.user);
-        setActiveTab('dashboard');
-      }
+      setCurrentUser(data.user);
+      try { localStorage.setItem('kea_current_user', JSON.stringify(data.user)); } catch {}
+      setActiveTab('dashboard');
     } catch (err: any) {
       setLoginError(err.message || 'Server network connection error');
     } finally {
       setAuthLoading(false);
-    }
-  };
-
-  // Secure MFA trigger
-  const confirmMfaVerification = async () => {
-    const tempId = (window as any).__tempUserId;
-    if (!tempId) return;
-
-    try {
-      const res = await fetch('/api/auth/mfa-verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: tempId, code: mfaCode })
-      });
-      const data = await res.json();
-      if (res.ok) {
-        const loggedUser = users.find(u => u.id === tempId) || data.user;
-        setCurrentUser(loggedUser);
-        setMfaModalOpen(false);
-        setActiveTab('dashboard');
-        setMfaCode('');
-      } else {
-        alert(data.error || "Security PIN verification failed!");
-      }
-    } catch (err) {
-      alert("Verification system offline.");
     }
   };
 
@@ -634,7 +614,7 @@ export default function App() {
 
   const logout = () => {
     setCurrentUser(null);
-    setMfaModalOpen(false);
+    try { localStorage.removeItem('kea_current_user'); } catch {}
   };
 
   // Create Case
@@ -727,37 +707,31 @@ export default function App() {
     return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
   };
 
+  const VAULT_CATEGORY_META: Record<Document['category'], { label: string; badge: string }> = {
+    ALLOTMENT: { label: 'Allotment', badge: 'bg-cyan-50 text-cyan-800 border-cyan-200' },
+    BIRTH_CERTIFICATE: { label: 'Birth Certificate', badge: 'bg-sky-50 text-sky-700 border-sky-200' },
+    CONTRACT: { label: 'Contract', badge: 'bg-blue-50 text-blue-700 border-blue-200' },
+    COURT_ORDER: { label: 'Court Order', badge: 'bg-purple-50 text-purple-700 border-purple-200' },
+    DEATH_CERTIFICATE: { label: 'Death Certificate', badge: 'bg-stone-100 text-stone-800 border-stone-300' },
+    EVIDENCE: { label: 'Evidence', badge: 'bg-amber-50 text-amber-800 border-amber-200' },
+    GAZETTE_NOTICE: { label: 'Gazette Notice', badge: 'bg-orange-50 text-orange-700 border-orange-200' },
+    INVOICE: { label: 'Invoice', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    LAND_SHARE_DOCUMENT: { label: 'Land Share Document', badge: 'bg-lime-50 text-lime-800 border-lime-200' },
+    MARRIAGE: { label: 'Marriages', badge: 'bg-rose-50 text-rose-700 border-rose-200' },
+    OPINION: { label: 'Legal Opinion', badge: 'bg-teal-50 text-teal-700 border-teal-200' },
+    PLEADING: { label: 'Court Pleading', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+    RECEIPT: { label: 'Receipt', badge: 'bg-stone-100 text-stone-700 border-stone-200' },
+    SUCCESSION_DOCUMENT: { label: 'Succession Document', badge: 'bg-violet-50 text-violet-700 border-violet-200' },
+    TITLE: { label: 'Title', badge: 'bg-emerald-50 text-emerald-800 border-emerald-200' }
+  };
+
+  const getSortedVaultCategories = () =>
+    (Object.keys(VAULT_CATEGORY_META) as Document['category'][]).sort((a, b) =>
+      VAULT_CATEGORY_META[a].label.localeCompare(VAULT_CATEGORY_META[b].label)
+    );
+
   const getDocCategoryMeta = (category: Document['category']) => {
-    switch (category) {
-      case 'CONTRACT':
-        return { label: 'Contract', badge: 'bg-blue-50 text-blue-700 border-blue-200' };
-      case 'PLEADING':
-        return { label: 'Court Pleading', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
-      case 'EVIDENCE':
-        return { label: 'Evidence', badge: 'bg-amber-50 text-amber-800 border-amber-200' };
-      case 'COURT_ORDER':
-        return { label: 'Court Order', badge: 'bg-purple-50 text-purple-700 border-purple-200' };
-      case 'INVOICE':
-        return { label: 'Invoice', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
-      case 'OPINION':
-        return { label: 'Legal Opinion', badge: 'bg-teal-50 text-teal-700 border-teal-200' };
-      case 'RECEIPT':
-        return { label: 'Receipt', badge: 'bg-stone-100 text-stone-700 border-stone-200' };
-      case 'MARRIAGE':
-        return { label: 'Marriages', badge: 'bg-rose-50 text-rose-700 border-rose-200' };
-      case 'BIRTH_CERTIFICATE':
-        return { label: 'Birth Certificates', badge: 'bg-sky-50 text-sky-700 border-sky-200' };
-      case 'SUCCESSION_DOCUMENT':
-        return { label: 'Succession Documents', badge: 'bg-violet-50 text-violet-700 border-violet-200' };
-      case 'GAZETTE_NOTICE':
-        return { label: 'Gazette Notices', badge: 'bg-orange-50 text-orange-700 border-orange-200' };
-      case 'LAND_SHARE_DOCUMENT':
-        return { label: 'Land Share Documents', badge: 'bg-lime-50 text-lime-800 border-lime-200' };
-      case 'ALLOTMENT':
-        return { label: 'Allotments', badge: 'bg-cyan-50 text-cyan-800 border-cyan-200' };
-      default:
-        return { label: category, badge: 'bg-slate-100 text-slate-700 border-slate-200' };
-    }
+    return VAULT_CATEGORY_META[category] || { label: category, badge: 'bg-slate-100 text-slate-700 border-slate-200' };
   };
 
   const getFileExtensionBadge = (name: string, fileType?: string) => {
@@ -886,11 +860,17 @@ export default function App() {
     BOARD_RESOLUTION: { label: "Board Resolution", badge: "bg-rose-50 text-rose-700 border-rose-200" },
     MOTOR_VEHICLE: { label: "Motor Vehicle", badge: "bg-orange-50 text-orange-700 border-orange-200" },
     MACHINERY: { label: "Machinery", badge: "bg-zinc-100 text-zinc-700 border-zinc-300" },
+    MOTOR_VEHICLE_MACHINERY: { label: "Motor Vehicle / Machinery", badge: "bg-orange-100 text-orange-800 border-orange-200" },
     CONVEYANCING: { label: "Conveyancing", badge: "bg-emerald-50 text-emerald-800 border-emerald-200" },
     LEASES: { label: "Leases", badge: "bg-cyan-50 text-cyan-800 border-cyan-200" },
-    AGREEMENTS: { label: "Agreements", badge: "bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200" },
+    AGREEMENTS: { label: "Agreement", badge: "bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200" },
     OTHER: { label: "Other Document", badge: "bg-slate-100 text-slate-700 border-slate-200" }
   };
+
+  const getSortedClientDocTypes = () =>
+    (Object.keys(CLIENT_DOC_TYPE_META) as ClientDocumentType[]).sort((a, b) =>
+      CLIENT_DOC_TYPE_META[a].label.localeCompare(CLIENT_DOC_TYPE_META[b].label)
+    );
 
   const getClientTypeBadge = (clientType: ClientProfile['clientType']) => {
     switch (clientType) {
@@ -2375,6 +2355,7 @@ Evidence Act (Cap 80), access and modifications are logged.
 
   // Filter dynamic metrics per login user role
   const isReceptionist = currentUser?.role === UserRole.RECEPTIONIST;
+  const canModule = (module: ModuleKey) => canAccessModule(currentUser, rolePermissions, module);
   const canManageMyCalendar =
     currentUser?.role === UserRole.SUPER_ADMIN ||
     currentUser?.role === UserRole.LAWYER ||
@@ -2545,43 +2526,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           </div>
         </div>
 
-        {/* Interactive Secure MFA authentication verification panel pop */}
-        {mfaModalOpen && (
-          <div className="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-            <div className="bg-brand-blue border-2 border-brand-gold p-6 rounded-xl max-w-sm w-full shadow-2xl relative animate-fade-in">
-              <div className="text-center">
-                <div className="w-12 h-12 bg-brand-gold/10 rounded-full border border-brand-gold flex items-center justify-center mx-auto mb-4">
-                  <Shield className="w-6 h-6 text-brand-gold" />
-                </div>
-                <h3 className="font-display font-bold text-xl text-white mb-2">2FA Security Token</h3>
-                <p className="text-slate-300 text-xs mb-6">Enter the high-security verification code associated with this accounts biometric security sequence.</p>
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={mfaCode}
-                  onChange={(e) => setMfaCode(e.target.value)}
-                  placeholder="E.g., 123456"
-                  className="w-full text-center py-3 bg-slate-950 border border-brand-gold/40 text-brand-gold tracking-widest font-mono text-xl rounded-lg focus:outline-none focus:border-brand-gold focus:ring-1 focus:ring-brand-gold mb-6"
-                />
-                
-                <div className="flex gap-2">
-                  <button 
-                    onClick={() => setMfaModalOpen(false)}
-                    className="flex-1 py-2 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-400 hover:text-white rounded-lg text-xs transition-colors"
-                  >
-                    Bypass Cancel
-                  </button>
-                  <button 
-                    onClick={confirmMfaVerification}
-                    className="flex-1 py-2 bg-brand-gold text-brand-blue font-bold rounded-lg text-xs hover:bg-brand-gold-light transition-colors"
-                  >
-                    Authorize Node
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+
       </div>
     );
   }
@@ -3120,6 +3065,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           <nav className="p-3 space-y-1">
             <button 
               onClick={() => setActiveTab('dashboard')}
+              style={{ display: canModule('dashboard') ? undefined : 'none' }}
               className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'dashboard' ? 'bg-brand-gold text-brand-blue block font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
             >
               <Briefcase className="w-4 h-4" />
@@ -3130,6 +3076,7 @@ Evidence Act (Cap 80), access and modifications are logged.
               <>
                 <button 
                   onClick={() => { setActiveTab('cases'); systemInitLoad(); }}
+                  style={{ display: canModule('cases') ? undefined : 'none' }}
                   className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'cases' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
                 >
                   <div className="flex items-center gap-3">
@@ -3141,6 +3088,7 @@ Evidence Act (Cap 80), access and modifications are logged.
 
                 <button 
                   onClick={() => { setActiveTab('agreements'); systemInitLoad(); }}
+                  style={{ display: canModule('agreements') ? undefined : 'none' }}
                   className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'agreements' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
                 >
                   <div className="flex items-center gap-3">
@@ -3150,7 +3098,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                   <span className="bg-slate-900/60 text-white rounded-full px-1.5 py-0.5 text-[10px] font-mono leading-none">{filteredCases.filter(c => c.category === 'AGREEMENTS').length}</span>
                 </button>
 
-                {currentUser.role !== UserRole.CLIENT && (
+                {currentUser.role !== UserRole.CLIENT && canModule('clients') && (
                   <button 
                     onClick={() => { setActiveTab('clients'); systemInitLoad(); }}
                     className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'clients' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
@@ -3163,7 +3111,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                   </button>
                 )}
 
-                {currentUser.role !== UserRole.CLIENT && (
+                {currentUser.role !== UserRole.CLIENT && canModule('documents') && (
                   <button 
                     onClick={() => { setActiveTab('documents'); systemInitLoad(); }}
                     className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'documents' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
@@ -3178,13 +3126,14 @@ Evidence Act (Cap 80), access and modifications are logged.
 
             <button 
               onClick={() => { setActiveTab('billing'); systemInitLoad(); }}
+              style={{ display: canModule('billing') ? undefined : 'none' }}
               className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'billing' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
             >
               <DollarSign className="w-4 h-4" />
               <span>Ledger &amp; Invoices</span>
             </button>
 
-            {canManageMyCalendar && (
+            {canManageMyCalendar && canModule('calendar') && (
               <button 
                 onClick={() => { setActiveTab('calendar'); systemInitLoad(); }}
                 className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'calendar' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
@@ -3197,7 +3146,7 @@ Evidence Act (Cap 80), access and modifications are logged.
               </button>
             )}
 
-            {!isReceptionist && (
+            {!isReceptionist && canModule('ai') && (
               <button 
                 onClick={() => setActiveTab('ai')}
                 className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'ai' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'bg-brand-gold/10 text-brand-gold-light hover:bg-brand-gold/20'}`}
@@ -3214,6 +3163,7 @@ Evidence Act (Cap 80), access and modifications are logged.
               <>
                 <button 
                   onClick={() => { setActiveTab('performance'); systemInitLoad(); }}
+                  style={{ display: canModule('performance') ? undefined : 'none' }}
                   className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'performance' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
                 >
                   <div className="flex items-center gap-3">
@@ -3229,6 +3179,7 @@ Evidence Act (Cap 80), access and modifications are logged.
 
                 <button 
                   onClick={() => { setActiveTab('memos'); systemInitLoad(); }}
+                  style={{ display: canModule('memos') ? undefined : 'none' }}
                   className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'memos' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
                 >
                   <div className="flex items-center gap-3">
@@ -3254,6 +3205,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                         }
                         setActiveTab('messenger');
                       }}
+                      style={{ display: canModule('messenger') ? undefined : 'none' }}
                       className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'messenger' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
                     >
                       <div className="flex items-center gap-3">
@@ -3271,6 +3223,7 @@ Evidence Act (Cap 80), access and modifications are logged.
 
                 <button 
                   onClick={() => { setActiveTab('leaves'); systemInitLoad(); }}
+                  style={{ display: canModule('leaves') ? undefined : 'none' }}
                   className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'leaves' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
                 >
                   <div className="flex items-center gap-3">
@@ -3286,21 +3239,35 @@ Evidence Act (Cap 80), access and modifications are logged.
 
                 {!isReceptionist && (
                   <>
-                    <button 
-                      onClick={() => setActiveTab('audit')}
-                      className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'audit' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
-                    >
-                      <Activity className="w-4 h-4" />
-                      <span>System Audit Logs</span>
-                    </button>
+                    {canModule('audit') && (
+                      <button 
+                        onClick={() => setActiveTab('audit')}
+                        className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'audit' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
+                      >
+                        <Activity className="w-4 h-4" />
+                        <span>System Audit Logs</span>
+                      </button>
+                    )}
 
-                    <button 
-                      onClick={() => setActiveTab('settings')}
-                      className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'settings' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
-                    >
-                      <Sliders className="w-4 h-4" />
-                      <span>Config & Rules</span>
-                    </button>
+                    {canModule('settings') && (
+                      <button 
+                        onClick={() => setActiveTab('settings')}
+                        className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'settings' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
+                      >
+                        <Sliders className="w-4 h-4" />
+                        <span>Config & Rules</span>
+                      </button>
+                    )}
+
+                    {canModule('staff') && currentUser.role === UserRole.SUPER_ADMIN && (
+                      <button 
+                        onClick={() => { setActiveTab('staff'); systemInitLoad(); }}
+                        className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-medium transition-colors ${activeTab === 'staff' ? 'bg-brand-gold text-brand-blue font-semibold shadow-md' : 'hover:bg-slate-800 hover:text-white'}`}
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Staff &amp; Access Control</span>
+                      </button>
+                    )}
                   </>
                 )}
               </>
@@ -3683,7 +3650,7 @@ Evidence Act (Cap 80), access and modifications are logged.
         <main className="flex-1 p-6 space-y-6 max-w-7xl w-full mx-auto animate-fade-in">
           
           {/* TAB 1: EXECUTIVE DASHBOARD */}
-          {activeTab === 'dashboard' && (
+          {activeTab === 'dashboard' && canModule('dashboard') && (
             <div className="space-y-6">
               
               {/* Premium Hello Board Banner */}
@@ -4124,7 +4091,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           )}
 
           {/* TAB 2: CASE REGISTRIES WORKSPACE */}
-          {activeTab === 'cases' && !isReceptionist && (() => {
+          {activeTab === 'cases' && !isReceptionist && canModule('cases') && (() => {
             const caseCategories: Array<{ key: "ALL" | Case['category']; label: string; badge: string }> = [
               { key: "ALL", label: "All Case Types", badge: "bg-slate-100 text-slate-700 border-slate-200" },
               { key: "LITIGATION", label: "Litigation", badge: "bg-indigo-50 text-indigo-700 border-indigo-200" },
@@ -4592,7 +4559,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 2B: DEDICATED AGREEMENTS SECTION */}
-          {activeTab === 'agreements' && !isReceptionist && (() => {
+          {activeTab === 'agreements' && !isReceptionist && canModule('agreements') && (() => {
             const aq = agreementsSearchQuery.trim().toLowerCase();
             const agreementMatters = filteredCases.filter(c => {
               if (c.category !== 'AGREEMENTS') return false;
@@ -4976,7 +4943,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 2C: CLIENTS & SEPARATE DOCUMENT BANKS WORKSPACE */}
-          {activeTab === 'clients' && !isReceptionist && currentUser.role !== UserRole.CLIENT && (() => {
+          {activeTab === 'clients' && !isReceptionist && currentUser.role !== UserRole.CLIENT && canModule('clients') && (() => {
             const isSuperAdmin = currentUser.role === UserRole.SUPER_ADMIN || currentUser.role === UserRole.MANAGING_PARTNER;
             const filteredClients = clients.filter(client => {
               if (clientTypeFilter !== "ALL" && client.clientType !== clientTypeFilter) return false;
@@ -5298,7 +5265,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                             className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 font-medium outline-none focus:ring-2 focus:ring-brand-gold"
                           >
                             <option value="ALL">All Document Types ({bankAllDocs.length})</option>
-                            {(Object.keys(CLIENT_DOC_TYPE_META) as ClientDocumentType[]).map(key => (
+                            {getSortedClientDocTypes().map(key => (
                               <option key={key} value={key}>{CLIENT_DOC_TYPE_META[key].label}</option>
                             ))}
                           </select>
@@ -5456,7 +5423,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 3: DOCUMENT SECURE VAULT */}
-          {activeTab === 'documents' && !isReceptionist && (() => {
+          {activeTab === 'documents' && !isReceptionist && canModule('documents') && (() => {
             const canSignDocs = currentUser.role === UserRole.SUPER_ADMIN;
             const signedCount = documents.filter(d => Boolean(d.digitalSignedBy)).length;
             const pendingCount = documents.length - signedCount;
@@ -5651,19 +5618,9 @@ Evidence Act (Cap 80), access and modifications are logged.
                         className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 focus:outline-none focus:border-brand-gold"
                       >
                         <option value="ALL">All Categories</option>
-                        <option value="CONTRACT">Contracts</option>
-                        <option value="PLEADING">Court Pleadings</option>
-                        <option value="EVIDENCE">Evidence</option>
-                        <option value="COURT_ORDER">Court Orders</option>
-                        <option value="INVOICE">Invoices</option>
-                        <option value="OPINION">Legal Opinions</option>
-                        <option value="RECEIPT">Receipts</option>
-                        <option value="MARRIAGE">Marriages</option>
-                        <option value="BIRTH_CERTIFICATE">Birth Certificates</option>
-                        <option value="SUCCESSION_DOCUMENT">Succession Documents</option>
-                        <option value="GAZETTE_NOTICE">Gazette Notices</option>
-                        <option value="LAND_SHARE_DOCUMENT">Land Share Documents</option>
-                        <option value="ALLOTMENT">Allotments</option>
+                        {getSortedVaultCategories().map((key) => (
+                          <option key={key} value={key}>{VAULT_CATEGORY_META[key].label}</option>
+                        ))}
                       </select>
                     </div>
 
@@ -6072,7 +6029,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 4: LEDGERS & BILLINGS */}
-          {activeTab === 'billing' && (() => {
+          {activeTab === 'billing' && canModule('billing') && (() => {
             const bq = billingSearchQuery.trim().toLowerCase();
             const filteredBillings = billings.filter(bill => {
               if (billingStatusFilter !== "ALL" && bill.status !== billingStatusFilter) return false;
@@ -6409,7 +6366,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 5: MY CALENDAR — ADVOCATE KURUMI ESENDI OFFICE & CLIENT SCHEDULES */}
-          {activeTab === 'calendar' && canManageMyCalendar && (() => {
+          {activeTab === 'calendar' && canManageMyCalendar && canModule('calendar') && (() => {
             const calq = calendarSearchQuery.trim().toLowerCase();
             const getEventTypeMeta = (t: CalendarEvent['type']) => {
               switch (t) {
@@ -6813,7 +6770,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 6: AI CO-PILOT ADVISORY / RESEARCH SANDBOX */}
-          {activeTab === 'ai' && !isReceptionist && (
+          {activeTab === 'ai' && !isReceptionist && canModule('ai') && (
             <div className="space-y-6">
               {renderAdminStampAndSignatureCard()}
               <div className="grid lg:grid-cols-12 gap-6">
@@ -7097,7 +7054,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           )}
 
           {/* TAB 7: SECURE TEAM MESSENGER */}
-          {activeTab === 'messenger' && (() => {
+          {activeTab === 'messenger' && canModule('messenger') && (() => {
             const staffQuery = messengerStaffSearch.trim().toLowerCase();
             const msgQuery = messengerMsgSearch.trim().toLowerCase();
             const filteredStaff = users
@@ -7314,7 +7271,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB 8: IMMUTABLE AUDIT LOGS */}
-          {activeTab === 'audit' && !isReceptionist && (() => {
+          {activeTab === 'audit' && !isReceptionist && canModule('audit') && (() => {
             const aq = auditSearchQuery.trim().toLowerCase();
             const filteredAuditLogs = auditLogs.filter(log => {
               if (auditModuleFilter !== "ALL" && log.module !== auditModuleFilter) return false;
@@ -7436,7 +7393,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           })()}
 
           {/* TAB: INTERNAL COMMUNICATIONS & ANNOUNCEMENTS MATRIX */}
-          {activeTab === 'memos' && (
+          {activeTab === 'memos' && canModule('memos') && (
             <div className="space-y-6">
               
               {/* Header Panel */}
@@ -7686,7 +7643,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           )}
 
           {/* TAB 8: STAFF TASKS & PERFORMANCE MANAGEMENT MODULE */}
-          {activeTab === 'performance' && (
+          {activeTab === 'performance' && canModule('performance') && (
             <div className="space-y-6 animate-fade-in font-sans">
               
               {/* Header Panel */}
@@ -8804,7 +8761,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           )}
 
           {/* TAB 11: LEAVE & AVAILABILITY WORKSPACE */}
-          {activeTab === 'leaves' && (
+          {activeTab === 'leaves' && canModule('leaves') && (
             <div className="space-y-6">
               {/* Header section with legal description and action button */}
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-6 rounded-xl border border-slate-200 shadow-sm transition-all hover:shadow-md">
@@ -9555,7 +9512,7 @@ Evidence Act (Cap 80), access and modifications are logged.
           )}
 
           {/* TAB 9: SYSTEM CONFIG & WORKFLOW RULES ENGINE */}
-          {activeTab === 'settings' && !isReceptionist && (
+          {activeTab === 'settings' && !isReceptionist && canModule('settings') && (
             <div className="space-y-6">
               {renderAdminStampAndSignatureCard()}
               <div className="grid lg:grid-cols-12 gap-6">
@@ -9671,6 +9628,16 @@ Evidence Act (Cap 80), access and modifications are logged.
               {renderGoogleCalendarSyncSubsystem()}
               
             </div>
+          )}
+
+          {/* TAB 10: STAFF & ROLE MODULE ACCESS CONTROL */}
+          {activeTab === 'staff' && currentUser.role === UserRole.SUPER_ADMIN && canModule('staff') && (
+            <StaffAccessManager
+              currentUser={currentUser}
+              users={users}
+              onUsersChanged={systemInitLoad}
+              onPermissionsChange={setRolePermissions}
+            />
           )}
 
         </main>
@@ -10128,19 +10095,9 @@ Evidence Act (Cap 80), access and modifications are logged.
                     onChange={(e) => setNewDocFile({ ...newDocFile, category: e.target.value as Document['category'] })}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-brand-gold"
                   >
-                    <option value="CONTRACT">Contract</option>
-                    <option value="PLEADING">Court Pleading / Affidavit</option>
-                    <option value="EVIDENCE">Evidence Exhibit</option>
-                    <option value="COURT_ORDER">Court Order / Judgement</option>
-                    <option value="INVOICE">Invoice</option>
-                    <option value="OPINION">Legal Opinion</option>
-                    <option value="RECEIPT">Receipt</option>
-                    <option value="MARRIAGE">Marriages</option>
-                    <option value="BIRTH_CERTIFICATE">Birth Certificates</option>
-                    <option value="SUCCESSION_DOCUMENT">Succession Documents</option>
-                    <option value="GAZETTE_NOTICE">Gazette Notices</option>
-                    <option value="LAND_SHARE_DOCUMENT">Land Share Documents</option>
-                    <option value="ALLOTMENT">Allotments</option>
+                    {getSortedVaultCategories().map((key) => (
+                      <option key={key} value={key}>{VAULT_CATEGORY_META[key].label}</option>
+                    ))}
                   </select>
                 </div>
 
@@ -11035,7 +10992,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                     onChange={(e) => setNewClientDocForm({ ...newClientDocForm, docType: e.target.value as ClientDocumentType })}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-brand-gold outline-none bg-white"
                   >
-                    {(Object.keys(CLIENT_DOC_TYPE_META) as ClientDocumentType[]).map(key => (
+                    {getSortedClientDocTypes().map(key => (
                       <option key={key} value={key}>{CLIENT_DOC_TYPE_META[key].label}</option>
                     ))}
                   </select>

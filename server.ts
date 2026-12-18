@@ -788,6 +788,52 @@ function initDatabase() {
 // Ensure init database is run
 let db = initDatabase();
 
+const DEFAULT_ROLE_PERMISSIONS: any = {
+  SUPER_ADMIN: { dashboard: true, cases: true, agreements: true, clients: true, documents: true, billing: true, calendar: true, ai: true, messenger: true, memos: true, performance: true, leaves: true, audit: true, settings: true, staff: true },
+  MANAGING_PARTNER: { dashboard: true, cases: true, agreements: true, clients: true, documents: true, billing: true, calendar: true, ai: true, messenger: true, memos: true, performance: true, leaves: true, audit: true, settings: true, staff: false },
+  ADVOCATE: { dashboard: true, cases: true, agreements: true, clients: true, documents: true, billing: true, calendar: true, ai: true, messenger: true, memos: true, performance: true, leaves: true, audit: false, settings: false, staff: false },
+  LAWYER: { dashboard: true, cases: true, agreements: true, clients: true, documents: true, billing: false, calendar: true, ai: true, messenger: true, memos: true, performance: true, leaves: true, audit: false, settings: false, staff: false },
+  ACCOUNTANT: { dashboard: true, cases: false, agreements: false, clients: true, documents: true, billing: true, calendar: true, ai: false, messenger: true, memos: true, performance: true, leaves: true, audit: false, settings: false, staff: false },
+  RECEPTIONIST: { dashboard: true, cases: false, agreements: false, clients: false, documents: false, billing: true, calendar: true, ai: false, messenger: true, memos: true, performance: true, leaves: true, audit: false, settings: false, staff: false },
+  PARALEGAL: { dashboard: true, cases: true, agreements: true, clients: true, documents: true, billing: false, calendar: true, ai: true, messenger: true, memos: true, performance: true, leaves: true, audit: false, settings: false, staff: false },
+  CLERK: { dashboard: true, cases: true, agreements: false, clients: true, documents: true, billing: false, calendar: true, ai: false, messenger: true, memos: true, performance: true, leaves: true, audit: false, settings: false, staff: false },
+  CLIENT: { dashboard: true, cases: true, agreements: false, clients: false, documents: false, billing: true, calendar: false, ai: false, messenger: false, memos: false, performance: false, leaves: false, audit: false, settings: false, staff: false }
+};
+
+function sanitizeUser(u: any) {
+  if (!u) return u;
+  const { password, ...rest } = u;
+  return rest;
+}
+function sanitizeUsers(arr: any[]) {
+  return (arr || []).map(sanitizeUser);
+}
+
+function ensureRolePermissionsAndPasswords() {
+  let changed = false;
+  if (!db.rolePermissions || typeof db.rolePermissions !== "object") {
+    db.rolePermissions = JSON.parse(JSON.stringify(DEFAULT_ROLE_PERMISSIONS));
+    changed = true;
+  }
+  for (const role of Object.keys(DEFAULT_ROLE_PERMISSIONS)) {
+    const defaults = DEFAULT_ROLE_PERMISSIONS[role];
+    const existing = db.rolePermissions[role] || {};
+    const merged = { ...defaults, ...existing };
+    if (Object.keys(merged).some((key) => existing[key] !== merged[key])) changed = true;
+    db.rolePermissions[role] = merged;
+  }
+  db.users = (db.users || []).map((u: any) => {
+    if (!u.password) {
+      changed = true;
+      return { ...u, password: "secure-password" };
+    }
+    return u;
+  });
+  if (changed) saveDatabase();
+}
+
+ensureRolePermissionsAndPasswords();
+
 if (!db.communications) {
   db.communications = [
     {
@@ -1453,20 +1499,27 @@ function triggerWorkflowsForNewCase(newCase: any, createdByUserId: string) {
 app.post("/api/auth/login", (req, res) => {
   const { email, password } = req.body;
   
-  // Find user by email (mock passwords for local demo setup)
-  const user = db.users.find((u: any) => u.email.toLowerCase() === email.toLowerCase());
+  const user = db.users.find((u: any) => u.email.toLowerCase() === String(email || "").toLowerCase());
   
   if (!user) {
     return res.status(401).json({ error: "Invalid email or credentials." });
   }
+  if (user.status === "INACTIVE") {
+    return res.status(403).json({ error: "This account has been disconnected. Contact the Super Admin." });
+  }
+  const storedPassword = user.password || "secure-password";
+  if (String(password || "") !== String(storedPassword)) {
+    logAction(user.id, "LOGIN_FAILED", "AUTH", `Failed login attempt for ${user.name} (invalid password).`, req.ip);
+    return res.status(401).json({ error: "Invalid email or credentials." });
+  }
 
   // Record audit log
-  logAction(user.id, "LOGIN_ATTEMPT", "AUTH", `User ${user.name} authenticated successfully with password.`, req.ip);
+  logAction(user.id, "LOGIN_ATTEMPT", "AUTH", `User ${user.name} authenticated successfully.`, req.ip);
 
   res.json({
-    user,
+    user: sanitizeUser(user),
     token: `mock-jwt-token-for-${user.id}`,
-    mfaRequired: user.mfaEnabled
+    mfaRequired: false
   });
 });
 
@@ -1489,7 +1542,8 @@ const isReceptionistOperator = (operatorId?: string) => {
 };
 
 app.get("/api/users", (req, res) => {
-  res.json(db.users);
+  // Never expose passwords to frontend
+  res.json(sanitizeUsers(db.users));
 });
 
 app.post("/api/users", (req, res) => {
@@ -1498,17 +1552,76 @@ app.post("/api/users", (req, res) => {
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
     return res.status(403).json({ error: "Access denied. Only Super Admin can create staff accounts." });
   }
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  if (!email) return res.status(400).json({ error: "Email is required." });
+  if (db.users.some((u: any) => String(u.email || "").toLowerCase() === email)) {
+    return res.status(409).json({ error: "A user with this email already exists." });
+  }
   const newUser = {
     id: "usr_" + Math.random().toString(36).substring(2, 9),
     status: "ACTIVE",
     mfaEnabled: false,
     createdAt: new Date().toISOString(),
-    ...req.body
+    name: String(req.body?.name || "").trim() || "New Staff",
+    email,
+    role: req.body?.role || "LAWYER",
+    phone: req.body?.phone || "",
+    department: req.body?.department || "",
+    barNumber: req.body?.barNumber || "",
+    password: String(req.body?.password || "secure-password")
   };
   db.users.push(newUser);
   saveDatabase();
   logAction(operator, "USER_CREATE", "SETTINGS", `Created user ${newUser.name} with role ${newUser.role}`);
-  res.status(201).json(newUser);
+  res.status(201).json(sanitizeUser(newUser));
+});
+
+app.put("/api/users/:id", (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "usr_admin";
+  const userObj = db.users.find((u: any) => u.id === operator);
+  if (!userObj || userObj.role !== "SUPER_ADMIN") {
+    return res.status(403).json({ error: "Access denied. Only Super Admin can update staff accounts." });
+  }
+  const { id } = req.params;
+  const index = db.users.findIndex((u: any) => u.id === id);
+  if (index === -1) return res.status(404).json({ error: "User not found" });
+  const existing = db.users[index];
+  const nextEmail = req.body?.email ? String(req.body.email).trim().toLowerCase() : existing.email;
+  if (nextEmail !== String(existing.email).toLowerCase() && db.users.some((u: any) => u.id !== id && String(u.email || "").toLowerCase() === nextEmail)) {
+    return res.status(409).json({ error: "Another user already uses this email." });
+  }
+  const updated = {
+    ...existing,
+    name: req.body?.name !== undefined ? String(req.body.name).trim() : existing.name,
+    email: nextEmail,
+    role: req.body?.role ?? existing.role,
+    phone: req.body?.phone ?? existing.phone,
+    department: req.body?.department ?? existing.department,
+    barNumber: req.body?.barNumber ?? existing.barNumber,
+    status: req.body?.status ?? existing.status,
+    password: req.body?.password ? String(req.body.password) : existing.password
+  };
+  db.users[index] = updated;
+  saveDatabase();
+  logAction(operator, "USER_UPDATE", "SETTINGS", `Updated user ${updated.name} (${updated.role}, ${updated.status})`);
+  res.json(sanitizeUser(updated));
+});
+
+app.patch("/api/users/:id/status", (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "usr_admin";
+  const userObj = db.users.find((u: any) => u.id === operator);
+  if (!userObj || userObj.role !== "SUPER_ADMIN") {
+    return res.status(403).json({ error: "Access denied. Only Super Admin can manage staff access." });
+  }
+  const { id } = req.params;
+  const index = db.users.findIndex((u: any) => u.id === id);
+  if (index === -1) return res.status(404).json({ error: "User not found" });
+  if (id === operator) return res.status(400).json({ error: "You cannot disconnect your own account." });
+  const status = req.body?.status === "INACTIVE" ? "INACTIVE" : "ACTIVE";
+  db.users[index] = { ...db.users[index], status };
+  saveDatabase();
+  logAction(operator, status === "INACTIVE" ? "USER_DISCONNECT" : "USER_REACTIVATE", "SETTINGS", `${status === "INACTIVE" ? "Disconnected" : "Reactivated"} user ${db.users[index].name}`);
+  res.json(sanitizeUser(db.users[index]));
 });
 
 app.delete("/api/users/:id", (req, res) => {
@@ -1527,6 +1640,38 @@ app.delete("/api/users/:id", (req, res) => {
   
   logAction(operator, "USER_DELETE", "SETTINGS", `Deleted user account for ${removed.name}`);
   res.json({ success: true });
+});
+
+app.get("/api/role-permissions", (req, res) => {
+  ensureRolePermissionsAndPasswords();
+  res.json(db.rolePermissions || DEFAULT_ROLE_PERMISSIONS);
+});
+
+app.put("/api/role-permissions", (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "usr_admin";
+  const userObj = db.users.find((u: any) => u.id === operator);
+  if (!userObj || userObj.role !== "SUPER_ADMIN") {
+    return res.status(403).json({ error: "Access denied. Only Super Admin can configure role access." });
+  }
+  const incoming = req.body?.rolePermissions;
+  if (!incoming || typeof incoming !== "object") {
+    return res.status(400).json({ error: "rolePermissions object is required." });
+  }
+  const next: any = JSON.parse(JSON.stringify(DEFAULT_ROLE_PERMISSIONS));
+  for (const role of Object.keys(next)) {
+    if (incoming[role] && typeof incoming[role] === "object") {
+      for (const mod of Object.keys(next[role])) {
+        if (typeof incoming[role][mod] === "boolean") next[role][mod] = incoming[role][mod];
+      }
+    }
+  }
+  // Keep super admin fully enabled to avoid lockout
+  next.SUPER_ADMIN = { ...next.SUPER_ADMIN, dashboard: true, settings: true };
+  for (const k of Object.keys(next.SUPER_ADMIN)) next.SUPER_ADMIN[k] = true;
+  db.rolePermissions = next;
+  saveDatabase();
+  logAction(operator, "ROLE_PERMISSIONS_UPDATE", "SETTINGS", "Updated role-to-module access matrix.");
+  res.json(db.rolePermissions);
 });
 
 // 2. Cases API
@@ -3398,7 +3543,12 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        watch: {
+          ignored: ['**/database.json', '**/server.ts', '**/dist/**', '**/.git/**']
+        }
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
