@@ -6,19 +6,33 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
+import { neon } from "@neondatabase/serverless";
 import { UserRole, CaseStatus, CasePriority } from "./src/types";
 
 dotenv.config();
 
-const app = express();
-const PORT = 3000;
+export const app = express();
+const PORT = Number(process.env.PORT || 3000);
 const DB_FILE = path.join(process.cwd(), "database.json");
+const DATABASE_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || "";
+const sqlDb = DATABASE_URL ? neon(DATABASE_URL) : null;
+let dbWriteQueue: Promise<void> = Promise.resolve();
+let dbReady: Promise<void> | null = null;
 
 app.use(express.json({ limit: "50mb" }));
+
+// Ensure DB is ready for API requests (required for Vercel serverless cold starts)
+app.use("/api", async (_req, _res, next) => {
+  try {
+    await ensureDbReady();
+    next();
+  } catch (e) {
+    next(e);
+  }
+});
 
 // Initialize Gemini Client safely
 let ai: GoogleGenAI | null = null;
@@ -33,18 +47,8 @@ if (process.env.GEMINI_API_KEY) {
   });
 }
 
-// Ensure database file exists with baseline high-quality seed content
-function initDatabase() {
-  if (fs.existsSync(DB_FILE)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(DB_FILE, "utf-8"));
-      if (data.users && data.cases) {
-        return data;
-      }
-    } catch (e) {
-      console.error("Failed to parse database.json, resetting to default...", e);
-    }
-  }
+// Ensure database exists with baseline high-quality seed content
+function buildInitialData() {
 
   const initialData = {
     users: [
@@ -781,12 +785,55 @@ function initDatabase() {
     ]
   };
 
-  fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2), "utf-8");
   return initialData;
 }
 
-// Ensure init database is run
-let db = initDatabase();
+async function loadDatabase() {
+  if (sqlDb) {
+    try {
+      await (sqlDb as any)`CREATE TABLE IF NOT EXISTS app_state (id TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+      const rows: any[] = await (sqlDb as any)`SELECT data FROM app_state WHERE id = 'main' LIMIT 1` as any;
+      const row = rows && rows[0];
+      if (row && row.data && row.data.users && row.data.cases) {
+        console.log("[DB] Loaded state from Neon Postgres.");
+        return row.data;
+      }
+      const seeded = buildInitialData();
+      await (sqlDb as any)`INSERT INTO app_state (id, data, updated_at) VALUES ('main', ${JSON.stringify(seeded)}::jsonb, NOW())
+        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`;
+      console.log("[DB] Seeded Neon Postgres with initial state.");
+      return seeded;
+    } catch (e: any) {
+      console.error("[DB] Neon init failed, falling back to local file:", (e as any)?.message || e);
+    }
+  }
+  if (fs.existsSync(DB_FILE)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(DB_FILE, "utf-8"));
+      if (data.users && data.cases) return data;
+    } catch (e) {
+      console.error("Failed to parse database.json, resetting to default...", e);
+    }
+  }
+  const initialData = buildInitialData();
+  try { fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2), "utf-8"); } catch {}
+  return initialData;
+}
+
+let db: any = buildInitialData();
+
+async function ensureDbReady() {
+  if (!dbReady) {
+    dbReady = (async () => {
+      db = await loadDatabase();
+      await runMigrations();
+    })().catch((e) => {
+      dbReady = null;
+      throw e;
+    });
+  }
+  return dbReady;
+}
 
 const DEFAULT_ROLE_PERMISSIONS: any = {
   SUPER_ADMIN: { dashboard: true, cases: true, agreements: true, clients: true, documents: true, billing: true, calendar: true, ai: true, messenger: true, memos: true, performance: true, leaves: true, audit: true, settings: true, staff: true },
@@ -809,7 +856,7 @@ function sanitizeUsers(arr: any[]) {
   return (arr || []).map(sanitizeUser);
 }
 
-function ensureRolePermissionsAndPasswords() {
+async function ensureRolePermissionsAndPasswords() {
   let changed = false;
   if (!db.rolePermissions || typeof db.rolePermissions !== "object") {
     db.rolePermissions = JSON.parse(JSON.stringify(DEFAULT_ROLE_PERMISSIONS));
@@ -829,12 +876,13 @@ function ensureRolePermissionsAndPasswords() {
     }
     return u;
   });
-  if (changed) saveDatabase();
+  if (changed) { await saveDatabase(); }
 }
 
-ensureRolePermissionsAndPasswords();
+async function runMigrations() {
+  await ensureRolePermissionsAndPasswords();
 
-if (!db.communications) {
+  if (!db.communications) {
   db.communications = [
     {
       id: "comm_1",
@@ -874,7 +922,7 @@ if (!db.communications) {
       attachments: []
     }
   ];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.leaveRequests) {
@@ -922,7 +970,7 @@ if (!db.leaveRequests) {
       createdAt: "2026-06-05T09:00:00Z"
     }
   ];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.firmSettings) {
@@ -932,10 +980,10 @@ if (!db.firmSettings) {
     advocateName: "Kurumi Esendi, Senior Counsel",
     stamps: []
   };
-  saveDatabase();
+  await saveDatabase();
 } else if (!Array.isArray(db.firmSettings.stamps)) {
   db.firmSettings.stamps = [];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.googleCalendarSettings) {
@@ -949,12 +997,12 @@ if (!db.googleCalendarSettings) {
     syncLeaves: true,
     syncBilling: true
   };
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.googleTokens) {
   db.googleTokens = [];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.syncLogs) {
@@ -970,7 +1018,7 @@ if (!db.syncLogs) {
       operatorName: "Kurumi Esendi"
     }
   ];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.clients) {
@@ -1028,7 +1076,7 @@ if (!db.clients) {
       createdAt: "2026-05-28T09:00:00Z"
     }
   ];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.clientDocuments) {
@@ -1124,17 +1172,17 @@ if (!db.clientDocuments) {
       uploadedAt: "2026-05-28T11:00:00Z"
     }
   ];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!db.emailNotifications) {
   db.emailNotifications = [];
-  saveDatabase();
+  await saveDatabase();
 }
 
 if (!Array.isArray(db.scheduleAlerts)) {
   db.scheduleAlerts = [];
-  saveDatabase();
+  await saveDatabase();
 }
 
 // Replace legacy court-calendar demo seed events with Kurumi Esendi's Advocate & Office Engagements
@@ -1194,7 +1242,7 @@ if (Array.isArray(db.events)) {
         remindersSent: false
       }
     ];
-    saveDatabase();
+    await saveDatabase();
   }
 
   // Ensure all calendar venues adhere strictly to the 3 permitted locations
@@ -1213,11 +1261,23 @@ if (Array.isArray(db.events)) {
       migratedVenues = true;
     }
   });
-  if (migratedVenues) saveDatabase();
+  if (migratedVenues) { await saveDatabase(); }
+  }
 }
 
-function saveDatabase() {
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf-8");
+async function saveDatabase() {
+  const payload = JSON.stringify(db);
+  if (sqlDb) {
+    dbWriteQueue = dbWriteQueue.then(async () => {
+      await (sqlDb as any)`INSERT INTO app_state (id, data, updated_at) VALUES ('main', ${payload}::jsonb, NOW())
+        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`;
+    }).catch((e: any) => {
+      console.error("[DB] Neon save failed:", (e as any)?.message || e);
+      try { fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf-8"); } catch {}
+    });
+    return dbWriteQueue;
+  }
+  try { fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf-8"); } catch (e) { console.error("DB file save failed:", e); }
 }
 
 const smtpTransporter =
@@ -1233,7 +1293,7 @@ const smtpTransporter =
       })
     : null;
 
-function dispatchTaskAssignmentNotifications(task: any, assigner: any, recipient: any) {
+async function dispatchTaskAssignmentNotifications(task: any, assigner: any, recipient: any) {
   if (!task || !assigner || !recipient) return;
   const nowIso = new Date().toISOString();
 
@@ -1307,7 +1367,7 @@ function dispatchTaskAssignmentNotifications(task: any, assigner: any, recipient
   task.seenAt = undefined;
   task.seenVia = undefined;
 
-  saveDatabase();
+  await saveDatabase();
 
   if (smtpTransporter && recipient.email) {
     smtpTransporter
@@ -1317,19 +1377,19 @@ function dispatchTaskAssignmentNotifications(task: any, assigner: any, recipient
         subject: emailEntry.subject,
         text: emailEntry.body
       })
-      .then(() => {
+      .then(async () => {
         emailEntry.status = "SENT_SMTP";
         task.notificationEmailStatus = "SENT";
-        saveDatabase();
+        await saveDatabase();
       })
-      .catch((mailErr: any) => {
+      .catch(async (mailErr: any) => {
         console.error("SMTP task notification delivery warning:", mailErr?.message || mailErr);
         emailEntry.status = "DELIVERED_TO_INBOX";
-        saveDatabase();
+        await saveDatabase();
       });
   }
 
-  logAction(
+  await logAction(
     assigner.id,
     "TASK_NOTIFY",
     "TASK",
@@ -1352,7 +1412,7 @@ function getCalendarActivityLabel(type: string): string {
   }
 }
 
-function dispatchAssistantScheduleAlert(ev: any, operatorUser: any, actionType: "SCHEDULED" | "RESCHEDULED") {
+async function dispatchAssistantScheduleAlert(ev: any, operatorUser: any, actionType: "SCHEDULED" | "RESCHEDULED") {
   if (!ev || !operatorUser) return;
   // Push alert to Super Admin Kurumi Esendi whenever her assistant (Claire / non-Super-Admin) schedules her
   if (operatorUser.id === "usr_admin" || operatorUser.role === "SUPER_ADMIN") return;
@@ -1428,8 +1488,8 @@ function dispatchAssistantScheduleAlert(ev: any, operatorUser: any, actionType: 
     isRead: false
   });
 
-  saveDatabase();
-  logAction(
+  await saveDatabase();
+  await logAction(
     operatorUser.id,
     "CALENDAR_PUSH_ALERT",
     "CALENDAR",
@@ -1438,7 +1498,7 @@ function dispatchAssistantScheduleAlert(ev: any, operatorUser: any, actionType: 
 }
 
 // logHelper automatically records log info to state and saves it.
-function logAction(userId: string, action: string, moduleName: "AUTH" | "CASE" | "TASK" | "DOCUMENT" | "CLIENT" | "CALENDAR" | "FINANCE" | "SETTINGS" | "AI", details: string, ip: string = "127.0.0.1") {
+async function logAction(userId: string, action: string, moduleName: "AUTH" | "CASE" | "TASK" | "DOCUMENT" | "CLIENT" | "CALENDAR" | "FINANCE" | "SETTINGS" | "AI", details: string, ip: string = "127.0.0.1") {
   const user = db.users.find((u: any) => u.id === userId);
   const newAudit = {
     id: "aud_" + Date.now(),
@@ -1455,11 +1515,11 @@ function logAction(userId: string, action: string, moduleName: "AUTH" | "CASE" |
     db.audit = [];
   }
   db.audit.unshift(newAudit);
-  saveDatabase();
+  await saveDatabase();
 }
 
 // TASK AUTOMATION WORKFLOW TRIGGER ENGINE
-function triggerWorkflowsForNewCase(newCase: any, createdByUserId: string) {
+async function triggerWorkflowsForNewCase(newCase: any, createdByUserId: string) {
   const rule = db.automationRules.find((r: any) => r.category === newCase.category);
   if (!rule) return;
 
@@ -1490,13 +1550,13 @@ function triggerWorkflowsForNewCase(newCase: any, createdByUserId: string) {
     db.tasks.push(newTask);
   });
 
-  saveDatabase();
-  logAction(createdByUserId || "SYSTEM", "TRIGGER_AUTOMATED_WORKFLOW", "TASK", `Autonomous rules triggered for case category ${newCase.category}. Created ${rule.actions.length} automated tasks.`);
+  await saveDatabase();
+  await logAction(createdByUserId || "SYSTEM", "TRIGGER_AUTOMATED_WORKFLOW", "TASK", `Autonomous rules triggered for case category ${newCase.category}. Created ${rule.actions.length} automated tasks.`);
 }
 
 // REST APIs
 // 1. Authentication
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", async (req, res) => {
   const { email, password } = req.body;
   
   const user = db.users.find((u: any) => u.email.toLowerCase() === String(email || "").toLowerCase());
@@ -1509,12 +1569,12 @@ app.post("/api/auth/login", (req, res) => {
   }
   const storedPassword = user.password || "secure-password";
   if (String(password || "") !== String(storedPassword)) {
-    logAction(user.id, "LOGIN_FAILED", "AUTH", `Failed login attempt for ${user.name} (invalid password).`, req.ip);
+    await logAction(user.id, "LOGIN_FAILED", "AUTH", `Failed login attempt for ${user.name} (invalid password).`, req.ip);
     return res.status(401).json({ error: "Invalid email or credentials." });
   }
 
   // Record audit log
-  logAction(user.id, "LOGIN_ATTEMPT", "AUTH", `User ${user.name} authenticated successfully.`, req.ip);
+  await logAction(user.id, "LOGIN_ATTEMPT", "AUTH", `User ${user.name} authenticated successfully.`, req.ip);
 
   res.json({
     user: sanitizeUser(user),
@@ -1523,13 +1583,13 @@ app.post("/api/auth/login", (req, res) => {
   });
 });
 
-app.post("/api/auth/mfa-verify", (req, res) => {
+app.post("/api/auth/mfa-verify", async (req, res) => {
   const { userId, code } = req.body;
   const user = db.users.find((u: any) => u.id === userId);
   if (!user) return res.status(404).json({ error: "User not found" });
 
   if (code === "123456" || code?.length === 6) {
-    logAction(user.id, "MFA_VERIFIED", "AUTH", `MFA security token verified for ${user.name}`, req.ip);
+    await logAction(user.id, "MFA_VERIFIED", "AUTH", `MFA security token verified for ${user.name}`, req.ip);
     return res.json({ success: true, user });
   }
   res.status(400).json({ error: "Invalid authenticator pin code." });
@@ -1541,12 +1601,12 @@ const isReceptionistOperator = (operatorId?: string) => {
   return u?.role === "RECEPTIONIST";
 };
 
-app.get("/api/users", (req, res) => {
+app.get("/api/users", async (req, res) => {
   // Never expose passwords to frontend
   res.json(sanitizeUsers(db.users));
 });
 
-app.post("/api/users", (req, res) => {
+app.post("/api/users", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
@@ -1571,12 +1631,12 @@ app.post("/api/users", (req, res) => {
     password: String(req.body?.password || "secure-password")
   };
   db.users.push(newUser);
-  saveDatabase();
-  logAction(operator, "USER_CREATE", "SETTINGS", `Created user ${newUser.name} with role ${newUser.role}`);
+  await saveDatabase();
+  await logAction(operator, "USER_CREATE", "SETTINGS", `Created user ${newUser.name} with role ${newUser.role}`);
   res.status(201).json(sanitizeUser(newUser));
 });
 
-app.put("/api/users/:id", (req, res) => {
+app.put("/api/users/:id", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
@@ -1602,12 +1662,12 @@ app.put("/api/users/:id", (req, res) => {
     password: req.body?.password ? String(req.body.password) : existing.password
   };
   db.users[index] = updated;
-  saveDatabase();
-  logAction(operator, "USER_UPDATE", "SETTINGS", `Updated user ${updated.name} (${updated.role}, ${updated.status})`);
+  await saveDatabase();
+  await logAction(operator, "USER_UPDATE", "SETTINGS", `Updated user ${updated.name} (${updated.role}, ${updated.status})`);
   res.json(sanitizeUser(updated));
 });
 
-app.patch("/api/users/:id/status", (req, res) => {
+app.patch("/api/users/:id/status", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
@@ -1619,12 +1679,12 @@ app.patch("/api/users/:id/status", (req, res) => {
   if (id === operator) return res.status(400).json({ error: "You cannot disconnect your own account." });
   const status = req.body?.status === "INACTIVE" ? "INACTIVE" : "ACTIVE";
   db.users[index] = { ...db.users[index], status };
-  saveDatabase();
-  logAction(operator, status === "INACTIVE" ? "USER_DISCONNECT" : "USER_REACTIVATE", "SETTINGS", `${status === "INACTIVE" ? "Disconnected" : "Reactivated"} user ${db.users[index].name}`);
+  await saveDatabase();
+  await logAction(operator, status === "INACTIVE" ? "USER_DISCONNECT" : "USER_REACTIVATE", "SETTINGS", `${status === "INACTIVE" ? "Disconnected" : "Reactivated"} user ${db.users[index].name}`);
   res.json(sanitizeUser(db.users[index]));
 });
 
-app.delete("/api/users/:id", (req, res) => {
+app.delete("/api/users/:id", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
@@ -1636,18 +1696,18 @@ app.delete("/api/users/:id", (req, res) => {
   
   const removed = db.users[index];
   db.users.splice(index, 1);
-  saveDatabase();
+  await saveDatabase();
   
-  logAction(operator, "USER_DELETE", "SETTINGS", `Deleted user account for ${removed.name}`);
+  await logAction(operator, "USER_DELETE", "SETTINGS", `Deleted user account for ${removed.name}`);
   res.json({ success: true });
 });
 
-app.get("/api/role-permissions", (req, res) => {
-  ensureRolePermissionsAndPasswords();
+app.get("/api/role-permissions", async (req, res) => {
+  await ensureRolePermissionsAndPasswords();
   res.json(db.rolePermissions || DEFAULT_ROLE_PERMISSIONS);
 });
 
-app.put("/api/role-permissions", (req, res) => {
+app.put("/api/role-permissions", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
@@ -1669,13 +1729,13 @@ app.put("/api/role-permissions", (req, res) => {
   next.SUPER_ADMIN = { ...next.SUPER_ADMIN, dashboard: true, settings: true };
   for (const k of Object.keys(next.SUPER_ADMIN)) next.SUPER_ADMIN[k] = true;
   db.rolePermissions = next;
-  saveDatabase();
-  logAction(operator, "ROLE_PERMISSIONS_UPDATE", "SETTINGS", "Updated role-to-module access matrix.");
+  await saveDatabase();
+  await logAction(operator, "ROLE_PERMISSIONS_UPDATE", "SETTINGS", "Updated role-to-module access matrix.");
   res.json(db.rolePermissions);
 });
 
 // 2. Cases API
-app.get("/api/cases", (req, res) => {
+app.get("/api/cases", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   if (isReceptionistOperator(operator)) {
     return res.json([]);
@@ -1683,7 +1743,7 @@ app.get("/api/cases", (req, res) => {
   res.json(db.cases);
 });
 
-app.post("/api/cases", (req, res) => {
+app.post("/api/cases", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (userObj?.role === "RECEPTIONIST" || userObj?.role === "CLIENT") {
@@ -1730,17 +1790,17 @@ app.post("/api/cases", (req, res) => {
   };
 
   db.cases.unshift(newCase);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CASE_CREATE", "CASE", `Registered case file ${newCase.caseNumber}: ${newCase.title}`);
+  await logAction(operator, "CASE_CREATE", "CASE", `Registered case file ${newCase.caseNumber}: ${newCase.title}`);
   
   // Trigger autonomous task automation
-  triggerWorkflowsForNewCase(newCase, operator);
+  await triggerWorkflowsForNewCase(newCase, operator);
 
   res.status(201).json(newCase);
 });
 
-app.patch("/api/cases/:id", (req, res) => {
+app.patch("/api/cases/:id", async (req, res) => {
   const { id } = req.params;
   const caseItem = db.cases.find((c: any) => c.id === id);
   if (!caseItem) return res.status(404).json({ error: "Case not found" });
@@ -1767,9 +1827,9 @@ app.patch("/api/cases/:id", (req, res) => {
 
   // Update fields
   Object.assign(caseItem, req.body);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CASE_UPDATE", "CASE", `Updated case file ${caseItem.caseNumber}. Changes: ${changes.join(", ")}`);
+  await logAction(operator, "CASE_UPDATE", "CASE", `Updated case file ${caseItem.caseNumber}. Changes: ${changes.join(", ")}`);
   res.json(caseItem);
 });
 
@@ -1800,7 +1860,7 @@ app.post("/api/cases/:id/ai-summary", async (req, res) => {
     };
     const statutoryRef = categoryGuidance[caseItem.category] || "Laws of Kenya and Constitution of Kenya (2010)";
     caseItem.lastSummary = `[KENYAN LEGAL COUNSEL BRIEF] Matter ${caseItem.caseNumber} (${caseItem.category}) registered ${caseItem.courtName ? `before ${caseItem.courtName}` : 'as an out-of-court / transactional engagement'}.\n\nApplicable Kenyan Statutory Framework: ${statutoryRef}.\n\nAssessment: Based on the current filings and instructions, counsel should ensure strict compliance with statutory timelines, verify all authenticated supporting documents in the Vault, and advance the immediate checklist items. Next key date: ${caseItem.nextHearingDate || 'To be confirmed / Non-Court Milestone'}.`;
-    saveDatabase();
+    await saveDatabase();
     return res.json({ summary: caseItem.lastSummary, isMock: true });
   }
 
@@ -1824,10 +1884,10 @@ Highlight core legal risks, recommend the immediate next step, and suggest a hea
 
     const summaryText = response.text || "Failed to generate briefing document.";
     caseItem.lastSummary = summaryText;
-    saveDatabase();
+    await saveDatabase();
 
     const operator = req.headers["x-user-id"] as string || "usr_advocate";
-    logAction(operator, "CASE_AI_SUMMARY", "AI", `Generated smart case brief for ${caseItem.caseNumber}`);
+    await logAction(operator, "CASE_AI_SUMMARY", "AI", `Generated smart case brief for ${caseItem.caseNumber}`);
 
     res.json({ summary: summaryText });
   } catch (err: any) {
@@ -1837,7 +1897,7 @@ Highlight core legal risks, recommend the immediate next step, and suggest a hea
 });
 
 // 3. Tasks API
-app.get("/api/tasks", (req, res) => {
+app.get("/api/tasks", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   if (isReceptionistOperator(operator)) {
     return res.json(db.tasks.filter((t: any) => t.assignedToId === operator));
@@ -1845,7 +1905,7 @@ app.get("/api/tasks", (req, res) => {
   res.json(db.tasks);
 });
 
-app.post("/api/tasks", (req, res) => {
+app.post("/api/tasks", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || (userObj.role !== "SUPER_ADMIN" && userObj.role !== "MANAGING_PARTNER" && userObj.role !== "LAWYER" && userObj.role !== "ADVOCATE")) {
@@ -1865,18 +1925,18 @@ app.post("/api/tasks", (req, res) => {
   db.tasks.unshift(newTask);
 
   if (userObj.role === "SUPER_ADMIN" && recipient) {
-    dispatchTaskAssignmentNotifications(newTask, userObj, recipient);
+    await dispatchTaskAssignmentNotifications(newTask, userObj, recipient);
   } else {
-    saveDatabase();
+    await saveDatabase();
   }
 
   syncToGoogleCalendar("TASK_DEADLINE", newTask, "UPSERT", operator, userObj?.name);
 
-  logAction(operator, "TASK_CREATE", "TASK", `Assigned task "${newTask.title}" to ${newTask.assignedToName}`);
+  await logAction(operator, "TASK_CREATE", "TASK", `Assigned task "${newTask.title}" to ${newTask.assignedToName}`);
   res.status(201).json(newTask);
 });
 
-app.patch("/api/tasks/:id", (req, res) => {
+app.patch("/api/tasks/:id", async (req, res) => {
   const { id } = req.params;
   const task = db.tasks.find((t: any) => t.id === id);
   if (!task) return res.status(404).json({ error: "Task not found" });
@@ -1911,20 +1971,20 @@ app.patch("/api/tasks/:id", (req, res) => {
     (restBody.assignedToId !== prevAssignedToId || Boolean(notifyAssignee));
 
   if (shouldNotifyStaff) {
-    dispatchTaskAssignmentNotifications(task, userObj, recipient);
+    await dispatchTaskAssignmentNotifications(task, userObj, recipient);
   } else {
-    saveDatabase();
+    await saveDatabase();
   }
 
   // If completed, let's clean up from Google Calendar, otherwise update
   syncToGoogleCalendar("TASK_DEADLINE", task, task.status === "COMPLETED" ? "DELETE" : "UPSERT", operator, userObj?.name);
 
-  logAction(operator, "TASK_UPDATE", "TASK", `Modified task "${task.title}". Status: ${task.status}.`);
+  await logAction(operator, "TASK_UPDATE", "TASK", `Modified task "${task.title}". Status: ${task.status}.`);
   res.json(task);
 });
 
 // Mark assigned task notification as seen/opened by the assigned staff member
-app.post("/api/tasks/:id/acknowledge", (req, res) => {
+app.post("/api/tasks/:id/acknowledge", async (req, res) => {
   const { id } = req.params;
   const task = db.tasks.find((t: any) => t.id === id);
   if (!task) return res.status(404).json({ error: "Task not found." });
@@ -1944,7 +2004,7 @@ app.post("/api/tasks/:id/acknowledge", (req, res) => {
     task.seenByAssignee = true;
     task.seenAt = nowIso;
     task.seenVia = via;
-    logAction(operator, "TASK_SEEN", "TASK", `${userObj.name} opened & saw assigned task "${task.title}" (via ${via}).`);
+    await logAction(operator, "TASK_SEEN", "TASK", `${userObj.name} opened & saw assigned task "${task.title}" (via ${via}).`);
   }
 
   if (Array.isArray(db.messages)) {
@@ -1964,12 +2024,12 @@ app.post("/api/tasks/:id/acknowledge", (req, res) => {
     });
   }
 
-  saveDatabase();
+  await saveDatabase();
   res.json({ task, acknowledged: true });
 });
 
 // 4. Documents API
-app.get("/api/documents", (req, res) => {
+app.get("/api/documents", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   if (isReceptionistOperator(operator)) {
     return res.json([]);
@@ -1977,7 +2037,7 @@ app.get("/api/documents", (req, res) => {
   res.json(db.documents);
 });
 
-app.post("/api/documents", (req, res) => {
+app.post("/api/documents", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (userObj?.role === "RECEPTIONIST") {
@@ -2029,14 +2089,14 @@ app.post("/api/documents", (req, res) => {
   };
 
   db.documents.unshift(newDoc);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "DOCUMENT_UPLOAD", "DOCUMENT", `NOTIFICATION FOR SUPER ADMIN: User ${userObj?.name || 'Advocate Staff'} (${userObj?.role || 'Staff'}) uploaded file "${newDoc.name}"${newDoc.agreementType ? ` (${newDoc.agreementType})` : ''} into directory: ${caseText}`);
+  await logAction(operator, "DOCUMENT_UPLOAD", "DOCUMENT", `NOTIFICATION FOR SUPER ADMIN: User ${userObj?.name || 'Advocate Staff'} (${userObj?.role || 'Staff'}) uploaded file "${newDoc.name}"${newDoc.agreementType ? ` (${newDoc.agreementType})` : ''} into directory: ${caseText}`);
   res.status(201).json(newDoc);
 });
 
 // Document open log endpoint
-app.post("/api/documents/:id/log-open", (req, res) => {
+app.post("/api/documents/:id/log-open", async (req, res) => {
   const { id } = req.params;
   const doc = db.documents.find((d: any) => d.id === id);
   if (!doc) return res.status(404).json({ error: "Document not found." });
@@ -2047,12 +2107,12 @@ app.post("/api/documents/:id/log-open", (req, res) => {
   const executorName = userObj ? userObj.name : "Unknown User";
   const executorRole = userObj ? userObj.role : "Unknown Role";
 
-  logAction(operator, "DOCUMENT_OPEN", "DOCUMENT", `NOTIFICATION FOR SUPER ADMIN: User ${executorName} (${executorRole}) opened/viewed file "${doc.name}" in LexScript vault.`);
+  await logAction(operator, "DOCUMENT_OPEN", "DOCUMENT", `NOTIFICATION FOR SUPER ADMIN: User ${executorName} (${executorRole}) opened/viewed file "${doc.name}" in LexScript vault.`);
   res.json({ success: true });
 });
 
 // Document download log endpoint
-app.post("/api/documents/:id/log-download", (req, res) => {
+app.post("/api/documents/:id/log-download", async (req, res) => {
   const { id } = req.params;
   const doc = db.documents.find((d: any) => d.id === id);
   if (!doc) return res.status(404).json({ error: "Document not found." });
@@ -2063,12 +2123,12 @@ app.post("/api/documents/:id/log-download", (req, res) => {
   const executorName = userObj ? userObj.name : "Unknown User";
   const executorRole = userObj ? userObj.role : "Unknown Role";
 
-  logAction(operator, "DOCUMENT_DOWNLOAD", "DOCUMENT", `NOTIFICATION FOR SUPER ADMIN: User ${executorName} (${executorRole}) downloaded file "${doc.name}" from LexScript vault.`);
+  await logAction(operator, "DOCUMENT_DOWNLOAD", "DOCUMENT", `NOTIFICATION FOR SUPER ADMIN: User ${executorName} (${executorRole}) downloaded file "${doc.name}" from LexScript vault.`);
   res.json({ success: true });
 });
 
 // Digital signature & manual stamp placement endpoint (SUPER_ADMIN only)
-app.post("/api/documents/:id/sign", (req, res) => {
+app.post("/api/documents/:id/sign", async (req, res) => {
   const { id } = req.params;
   const doc = db.documents.find((d: any) => d.id === id);
   if (!doc) return res.status(404).json({ error: "Document not found." });
@@ -2099,14 +2159,14 @@ app.post("/api/documents/:id/sign", (req, res) => {
   doc.digitalSignedBy = userObj.name || "Kurumi Esendi";
   doc.digitalSignedAt = new Date().toISOString();
   doc.version += 1;
-  saveDatabase();
+  await saveDatabase();
 
   const stampSummary = doc.stampLabel ? ` with "${doc.stampLabel}" stamp` : "";
-  logAction(operator, "DOCUMENT_SIGN", "DOCUMENT", `Super Admin ${userObj.name} manually placed signature/stamp${stampSummary} (${placements.length} placement${placements.length === 1 ? "" : "s"}) on: ${doc.name}`);
+  await logAction(operator, "DOCUMENT_SIGN", "DOCUMENT", `Super Admin ${userObj.name} manually placed signature/stamp${stampSummary} (${placements.length} placement${placements.length === 1 ? "" : "s"}) on: ${doc.name}`);
   res.json(doc);
 });
 
-app.delete("/api/documents/:id", (req, res) => {
+app.delete("/api/documents/:id", async (req, res) => {
   const { id } = req.params;
   const docIndex = db.documents.findIndex((d: any) => d.id === id);
   if (docIndex === -1) return res.status(404).json({ error: "Document not found." });
@@ -2121,14 +2181,14 @@ app.delete("/api/documents/:id", (req, res) => {
   }
 
   db.documents.splice(docIndex, 1);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "DOCUMENT_DELETE", "DOCUMENT", `Removed document "${doc.name}" from Document Vault.`);
+  await logAction(operator, "DOCUMENT_DELETE", "DOCUMENT", `Removed document "${doc.name}" from Document Vault.`);
   res.json({ success: true, id });
 });
 
 // 4a. Clients & Client Document Banks API
-app.get("/api/clients", (req, res) => {
+app.get("/api/clients", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   const userObj = db.users.find((u: any) => u.id === operator);
   if (userObj?.role === "CLIENT") {
@@ -2137,7 +2197,7 @@ app.get("/api/clients", (req, res) => {
   res.json(db.clients || []);
 });
 
-app.post("/api/clients", (req, res) => {
+app.post("/api/clients", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role === "CLIENT") {
@@ -2169,13 +2229,13 @@ app.post("/api/clients", (req, res) => {
   };
 
   db.clients.unshift(newClient);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CLIENT_CREATE", "CLIENT", `Enrolled client "${newClient.name}" (${newClient.clientType}) into firm records by ${userObj.name}.`);
+  await logAction(operator, "CLIENT_CREATE", "CLIENT", `Enrolled client "${newClient.name}" (${newClient.clientType}) into firm records by ${userObj.name}.`);
   res.status(201).json(newClient);
 });
 
-app.patch("/api/clients/:id", (req, res) => {
+app.patch("/api/clients/:id", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role === "RECEPTIONIST" || userObj.role === "CLIENT") {
@@ -2193,13 +2253,13 @@ app.patch("/api/clients/:id", (req, res) => {
       }
     });
   }
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CLIENT_UPDATE", "CLIENT", `Updated client bank details for "${client.name}".`);
+  await logAction(operator, "CLIENT_UPDATE", "CLIENT", `Updated client bank details for "${client.name}".`);
   res.json(client);
 });
 
-app.delete("/api/clients/:id", (req, res) => {
+app.delete("/api/clients/:id", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || (userObj.role !== "SUPER_ADMIN" && userObj.role !== "MANAGING_PARTNER")) {
@@ -2213,13 +2273,13 @@ app.delete("/api/clients/:id", (req, res) => {
   if (Array.isArray(db.clientDocuments)) {
     db.clientDocuments = db.clientDocuments.filter((d: any) => d.clientId !== removed.id);
   }
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CLIENT_DELETE", "CLIENT", `Deleted client bank "${removed.name}" and its archived records.`);
+  await logAction(operator, "CLIENT_DELETE", "CLIENT", `Deleted client bank "${removed.name}" and its archived records.`);
   res.json({ success: true, id: removed.id });
 });
 
-app.get("/api/client-documents", (req, res) => {
+app.get("/api/client-documents", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   const userObj = db.users.find((u: any) => u.id === operator);
   if (isReceptionistOperator(operator) || userObj?.role === "CLIENT") {
@@ -2233,7 +2293,7 @@ app.get("/api/client-documents", (req, res) => {
   res.json(list);
 });
 
-app.post("/api/client-documents", (req, res) => {
+app.post("/api/client-documents", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role === "RECEPTIONIST" || userObj.role === "CLIENT") {
@@ -2269,13 +2329,13 @@ app.post("/api/client-documents", (req, res) => {
   };
 
   db.clientDocuments.unshift(newClientDoc);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CLIENT_DOC_UPLOAD", "CLIENT", `Uploaded "${newClientDoc.title}" (${newClientDoc.docType}) into ${client.name}'s document bank.`);
+  await logAction(operator, "CLIENT_DOC_UPLOAD", "CLIENT", `Uploaded "${newClientDoc.title}" (${newClientDoc.docType}) into ${client.name}'s document bank.`);
   res.status(201).json(newClientDoc);
 });
 
-app.delete("/api/client-documents/:id", (req, res) => {
+app.delete("/api/client-documents/:id", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role === "RECEPTIONIST" || userObj.role === "CLIENT") {
@@ -2293,18 +2353,18 @@ app.delete("/api/client-documents/:id", (req, res) => {
   }
 
   list.splice(idx, 1);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "CLIENT_DOC_DELETE", "CLIENT", `Removed "${doc.title}" from ${doc.clientName}'s document bank.`);
+  await logAction(operator, "CLIENT_DOC_DELETE", "CLIENT", `Removed "${doc.title}" from ${doc.clientName}'s document bank.`);
   res.json({ success: true, id: doc.id });
 });
 
 // 4b. Corporate Stamp & Advocate Signature Settings API
-app.get("/api/firm-settings", (req, res) => {
+app.get("/api/firm-settings", async (req, res) => {
   res.json(db.firmSettings || {});
 });
 
-app.post("/api/firm-settings", (req, res) => {
+app.post("/api/firm-settings", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
@@ -2327,14 +2387,14 @@ app.post("/api/firm-settings", (req, res) => {
   }
   
   Object.assign(db.firmSettings, req.body);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "SETTINGS_UPDATE", "SETTINGS", `Super Admin ${userObj?.name || 'Administrator'} updated firm official legal stamp and signature credentials.`);
+  await logAction(operator, "SETTINGS_UPDATE", "SETTINGS", `Super Admin ${userObj?.name || 'Administrator'} updated firm official legal stamp and signature credentials.`);
   res.json(db.firmSettings);
 });
 
 // Internal Communications APIs
-app.get("/api/communications", (req, res) => {
+app.get("/api/communications", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
 
@@ -2366,7 +2426,7 @@ app.get("/api/communications", (req, res) => {
   res.json(filtered);
 });
 
-app.post("/api/communications", (req, res) => {
+app.post("/api/communications", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
 
@@ -2396,13 +2456,13 @@ app.post("/api/communications", (req, res) => {
   };
 
   db.communications.unshift(newComm);
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "COMMUNICATION_BROADCAST", "SETTINGS", `Super Admin ${userObj.name} broadcasted internal communication: "${title}" targetting department: ${targetDepartment || 'ALL'}`);
+  await logAction(operator, "COMMUNICATION_BROADCAST", "SETTINGS", `Super Admin ${userObj.name} broadcasted internal communication: "${title}" targetting department: ${targetDepartment || 'ALL'}`);
   res.status(201).json(newComm);
 });
 
-app.post("/api/communications/:id/view", (req, res) => {
+app.post("/api/communications/:id/view", async (req, res) => {
   const { id } = req.params;
   const comm = db.communications.find((c: any) => c.id === id);
   if (!comm) return res.status(404).json({ error: "Communication not found." });
@@ -2420,14 +2480,14 @@ app.post("/api/communications/:id/view", (req, res) => {
       userName: userObj.name,
       viewedAt: new Date().toISOString()
     });
-    saveDatabase();
-    logAction(operator, "COMMUNICATION_READ", "SETTINGS", `User ${userObj.name} read internal communication: "${comm.title}"`);
+    await saveDatabase();
+    await logAction(operator, "COMMUNICATION_READ", "SETTINGS", `User ${userObj.name} read internal communication: "${comm.title}"`);
   }
 
   res.json(comm);
 });
 
-app.delete("/api/communications/:id", (req, res) => {
+app.delete("/api/communications/:id", async (req, res) => {
   const { id } = req.params;
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
@@ -2440,9 +2500,9 @@ app.delete("/api/communications/:id", (req, res) => {
   if (index === -1) return res.status(404).json({ error: "Communication not found." });
 
   const deleted = db.communications.splice(index, 1)[0];
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "COMMUNICATION_WITHDRAW", "SETTINGS", `Super Admin withdrew internal communication: "${deleted.title}"`);
+  await logAction(operator, "COMMUNICATION_WITHDRAW", "SETTINGS", `Super Admin withdrew internal communication: "${deleted.title}"`);
   res.json({ success: true });
 });
 
@@ -2460,7 +2520,7 @@ const canManageAdvocateCalendar = (userId?: string) => {
 
 const ALLOWED_MEETING_VENUES = ["Advocate's Meeting", "Claire's Office", "Boardroom"] as const;
 
-app.get("/api/events", (req, res) => {
+app.get("/api/events", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   if (operator && !canManageAdvocateCalendar(operator)) {
     return res.json([]);
@@ -2468,7 +2528,7 @@ app.get("/api/events", (req, res) => {
   res.json(db.events || []);
 });
 
-app.post("/api/events", (req, res) => {
+app.post("/api/events", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   if (!canManageAdvocateCalendar(operator)) {
     return res.status(403).json({ error: "Access denied. Only Advocate Kurumi Esendi and her assistant Claire can manage this calendar." });
@@ -2510,18 +2570,18 @@ app.post("/api/events", (req, res) => {
     });
   }
 
-  saveDatabase();
+  await saveDatabase();
 
-  dispatchAssistantScheduleAlert(newEv, userObj, "SCHEDULED");
+  await dispatchAssistantScheduleAlert(newEv, userObj, "SCHEDULED");
 
-  logAction(operator, "CALENDAR_SCHEDULE", "CALENDAR", `${newEv.scheduledByName} scheduled "${newEv.title}" (${newEv.type}) on Kurumi Esendi's Calendar for ${String(newEv.start || "").split("T")[0]} at ${newEv.location}.`);
+  await logAction(operator, "CALENDAR_SCHEDULE", "CALENDAR", `${newEv.scheduledByName} scheduled "${newEv.title}" (${newEv.type}) on Kurumi Esendi's Calendar for ${String(newEv.start || "").split("T")[0]} at ${newEv.location}.`);
   
   syncToGoogleCalendar(newEv.type === "CLIENT_MEETING" ? "CLIENT_MEETING" : "INTERNAL_MEETING", newEv, "UPSERT", operator, userObj?.name);
 
   res.status(201).json(newEv);
 });
 
-app.patch("/api/events/:id", (req, res) => {
+app.patch("/api/events/:id", async (req, res) => {
   const { id } = req.params;
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   if (!canManageAdvocateCalendar(operator)) {
@@ -2543,16 +2603,16 @@ app.patch("/api/events/:id", (req, res) => {
   }
 
   Object.assign(ev, req.body);
-  saveDatabase();
+  await saveDatabase();
 
-  dispatchAssistantScheduleAlert(ev, userObj, "RESCHEDULED");
+  await dispatchAssistantScheduleAlert(ev, userObj, "RESCHEDULED");
 
   syncToGoogleCalendar(ev.type === "CLIENT_MEETING" ? "CLIENT_MEETING" : "INTERNAL_MEETING", ev, "UPSERT", operator, userObj?.name);
-  logAction(operator, "CALENDAR_UPDATE", "CALENDAR", `${userObj?.name || "Operator"} updated schedule "${ev.title}" on Kurumi Esendi's Calendar.`);
+  await logAction(operator, "CALENDAR_UPDATE", "CALENDAR", `${userObj?.name || "Operator"} updated schedule "${ev.title}" on Kurumi Esendi's Calendar.`);
   res.json(ev);
 });
 
-app.delete("/api/events/:id", (req, res) => {
+app.delete("/api/events/:id", async (req, res) => {
   const { id } = req.params;
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   if (!canManageAdvocateCalendar(operator)) {
@@ -2567,14 +2627,14 @@ app.delete("/api/events/:id", (req, res) => {
   if (Array.isArray(db.scheduleAlerts)) {
     db.scheduleAlerts = db.scheduleAlerts.filter((a: any) => !(a.eventId === id && !a.acknowledgedAt));
   }
-  saveDatabase();
+  await saveDatabase();
 
   syncToGoogleCalendar(ev.type === "CLIENT_MEETING" ? "CLIENT_MEETING" : "INTERNAL_MEETING", ev, "DELETE", operator, userObj?.name);
-  logAction(operator, "CALENDAR_DELETE", "CALENDAR", `${userObj?.name || "Operator"} removed schedule "${ev.title}" from Kurumi Esendi's Calendar.`);
+  await logAction(operator, "CALENDAR_DELETE", "CALENDAR", `${userObj?.name || "Operator"} removed schedule "${ev.title}" from Kurumi Esendi's Calendar.`);
   res.json({ success: true });
 });
 
-app.get("/api/schedule-alerts", (req, res) => {
+app.get("/api/schedule-alerts", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   if (!operator || !canManageAdvocateCalendar(operator)) {
     return res.json([]);
@@ -2588,7 +2648,7 @@ app.get("/api/schedule-alerts", (req, res) => {
   res.json(db.scheduleAlerts.filter((a: any) => a.scheduledById === operator));
 });
 
-app.post("/api/schedule-alerts/:id/acknowledge", (req, res) => {
+app.post("/api/schedule-alerts/:id/acknowledge", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || (userObj.role !== "SUPER_ADMIN" && operator !== "usr_admin")) {
@@ -2601,13 +2661,13 @@ app.post("/api/schedule-alerts/:id/acknowledge", (req, res) => {
   if (!alertItem.acknowledgedAt) {
     alertItem.acknowledgedAt = new Date().toISOString();
     alertItem.acknowledgedBy = userObj.name;
-    saveDatabase();
-    logAction(operator, "CALENDAR_ALERT_ACK", "CALENDAR", `${userObj.name} acknowledged schedule alert for "${alertItem.title}" (${alertItem.dayOfWeek}, ${alertItem.date} ${alertItem.startTime}).`);
+    await saveDatabase();
+    await logAction(operator, "CALENDAR_ALERT_ACK", "CALENDAR", `${userObj.name} acknowledged schedule alert for "${alertItem.title}" (${alertItem.dayOfWeek}, ${alertItem.date} ${alertItem.startTime}).`);
   }
   res.json({ scheduleAlert: alertItem });
 });
 
-app.post("/api/schedule-alerts/acknowledge-all", (req, res) => {
+app.post("/api/schedule-alerts/acknowledge-all", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || (userObj.role !== "SUPER_ADMIN" && operator !== "usr_admin")) {
@@ -2623,16 +2683,16 @@ app.post("/api/schedule-alerts/acknowledge-all", (req, res) => {
       updated++;
     }
   });
-  if (updated > 0) saveDatabase();
+  if (updated > 0) { await saveDatabase(); }
   res.json({ updated });
 });
 
 // 6. Billing APIs
-app.get("/api/billing", (req, res) => {
+app.get("/api/billing", async (req, res) => {
   res.json(db.billing);
 });
 
-app.post("/api/billing", (req, res) => {
+app.post("/api/billing", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_accountant";
   const staffObj = db.users.find((u: any) => u.id === operator);
   if (staffObj?.role === "RECEPTIONIST" || staffObj?.role === "CLIENT") {
@@ -2655,16 +2715,16 @@ app.post("/api/billing", (req, res) => {
   };
 
   db.billing.unshift(newInvoice);
-  saveDatabase();
+  await saveDatabase();
 
   syncToGoogleCalendar("BILLING_DUE", newInvoice, "UPSERT", operator, staffObj?.name);
 
-  logAction(operator, "BILL_CREATE", "FINANCE", `Created client invoice ${newInvoice.invoiceNumber} for amount Kes ${newInvoice.totalAmount}`);
+  await logAction(operator, "BILL_CREATE", "FINANCE", `Created client invoice ${newInvoice.invoiceNumber} for amount Kes ${newInvoice.totalAmount}`);
   res.status(201).json(newInvoice);
 });
 
 // M-Pesa push Simulation (Lipa Na M-Pesa client portal integration)
-app.post("/api/billing/:id/mpesa-push", (req, res) => {
+app.post("/api/billing/:id/mpesa-push", async (req, res) => {
   const { id } = req.params;
   const invoice = db.billing.find((b: any) => b.id === id);
   if (!invoice) return res.status(404).json({ error: "Invoice registry entry not found." });
@@ -2675,9 +2735,9 @@ app.post("/api/billing/:id/mpesa-push", (req, res) => {
   invoice.paymentMethod = "M-PESA";
   invoice.paymentReference = paymentRef;
   invoice.paidDate = new Date().toISOString();
-  saveDatabase();
+  await saveDatabase();
 
-  logAction("usr_client", "MPESA_PAYMENT", "FINANCE", `Received Kes ${invoice.totalAmount} for Invoice ${invoice.invoiceNumber}. Reference: ${paymentRef}`, req.ip);
+  await logAction("usr_client", "MPESA_PAYMENT", "FINANCE", `Received Kes ${invoice.totalAmount} for Invoice ${invoice.invoiceNumber}. Reference: ${paymentRef}`, req.ip);
 
   res.json({
     success: true,
@@ -2687,7 +2747,7 @@ app.post("/api/billing/:id/mpesa-push", (req, res) => {
 });
 
 // 7. Audit Logging Retrieval
-app.get("/api/audit", (req, res) => {
+app.get("/api/audit", async (req, res) => {
   const operator = req.headers["x-user-id"] as string;
   if (isReceptionistOperator(operator)) {
     return res.json([]);
@@ -2696,11 +2756,11 @@ app.get("/api/audit", (req, res) => {
 });
 
 // 8. Secure internal messaging
-app.get("/api/messages", (req, res) => {
+app.get("/api/messages", async (req, res) => {
   res.json(db.messages);
 });
 
-app.post("/api/messages", (req, res) => {
+app.post("/api/messages", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_advocate";
   const userObj = db.users.find((u: any) => u.id === operator);
 
@@ -2719,11 +2779,11 @@ app.post("/api/messages", (req, res) => {
   };
 
   db.messages.push(newMsg);
-  saveDatabase();
+  await saveDatabase();
   res.status(201).json(newMsg);
 });
 
-app.post("/api/messages/mark-conversation-read", (req, res) => {
+app.post("/api/messages/mark-conversation-read", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   const partnerId = req.body?.partnerId as string;
   if (!operator || !partnerId) return res.json({ updated: 0 });
@@ -2759,11 +2819,11 @@ app.post("/api/messages/mark-conversation-read", (req, res) => {
     });
   }
 
-  if (updatedCount > 0) saveDatabase();
+  if (updatedCount > 0) { await saveDatabase(); }
   res.json({ updated: updatedCount });
 });
 
-app.get("/api/email-notifications", (req, res) => {
+app.get("/api/email-notifications", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role === "CLIENT") return res.json([]);
@@ -2774,7 +2834,7 @@ app.get("/api/email-notifications", (req, res) => {
   res.json(list.filter((e: any) => e.recipientId === operator || e.recipientEmail === userObj.email));
 });
 
-app.post("/api/email-notifications/:id/open", (req, res) => {
+app.post("/api/email-notifications/:id/open", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj) return res.status(401).json({ error: "Unauthorized" });
@@ -2792,7 +2852,7 @@ app.post("/api/email-notifications/:id/open", (req, res) => {
         task.seenByAssignee = true;
         task.seenAt = nowIso;
         task.seenVia = "EMAIL_ALERT";
-        logAction(operator, "TASK_SEEN", "TASK", `${userObj.name} opened email notification (${emailItem.recipientEmail}) for task "${task.title}".`);
+        await logAction(operator, "TASK_SEEN", "TASK", `${userObj.name} opened email notification (${emailItem.recipientEmail}) for task "${task.title}".`);
       }
       if (Array.isArray(db.messages)) {
         db.messages.forEach((m: any) => {
@@ -2803,18 +2863,18 @@ app.post("/api/email-notifications/:id/open", (req, res) => {
         });
       }
     }
-    saveDatabase();
+    await saveDatabase();
   }
 
   res.json({ emailNotification: emailItem });
 });
 
 // Leave Management APIs
-app.get("/api/leaves", (req, res) => {
+app.get("/api/leaves", async (req, res) => {
   res.json(db.leaveRequests || []);
 });
 
-app.post("/api/leaves", (req, res) => {
+app.post("/api/leaves", async (req, res) => {
   try {
     const operator = req.headers["x-user-id"] as string || "usr_anonymous";
     const userObj = db.users.find((u: any) => u.id === operator);
@@ -2840,9 +2900,9 @@ app.post("/api/leaves", (req, res) => {
       db.leaveRequests = [];
     }
     db.leaveRequests.unshift(newLeave);
-    saveDatabase();
+    await saveDatabase();
 
-    logAction(operator, "SYSTEM_INITIALIZATION", "SETTINGS", `Filed a ${newLeave.leaveType} leave request from ${newLeave.startDate} to ${newLeave.endDate}`);
+    await logAction(operator, "SYSTEM_INITIALIZATION", "SETTINGS", `Filed a ${newLeave.leaveType} leave request from ${newLeave.startDate} to ${newLeave.endDate}`);
     res.status(201).json(newLeave);
   } catch (err: any) {
     console.error("Error creating leave request:", err);
@@ -2850,7 +2910,7 @@ app.post("/api/leaves", (req, res) => {
   }
 });
 
-app.patch("/api/leaves/:id", (req, res) => {
+app.patch("/api/leaves/:id", async (req, res) => {
   try {
     const { id } = req.params;
     const operator = req.headers["x-user-id"] as string || "usr_anonymous";
@@ -2880,8 +2940,8 @@ app.patch("/api/leaves/:id", (req, res) => {
       leave.comments = req.body.comments;
     }
 
-    saveDatabase();
-    logAction(operator, "SYSTEM_INITIALIZATION", "SETTINGS", `Updated leave request ${id} status to ${leave.status}. Feedback: ${leave.comments}`);
+    await saveDatabase();
+    await logAction(operator, "SYSTEM_INITIALIZATION", "SETTINGS", `Updated leave request ${id} status to ${leave.status}. Feedback: ${leave.comments}`);
     res.json(leave);
   } catch (err: any) {
     console.error("Error updating leave request:", err);
@@ -3060,7 +3120,7 @@ When answering queries:
     const outputText = response.text || "AI client returned blank draft.";
     
     const operator = req.headers["x-user-id"] as string || "usr_advocate";
-    logAction(operator, "AI_COFIRM_RESEARCH", "AI", `Successfully processed legal advisory draft using Gemini AI API.`);
+    await logAction(operator, "AI_COFIRM_RESEARCH", "AI", `Successfully processed legal advisory draft using Gemini AI API.`);
 
     res.json({ answer: outputText });
   } catch (err: any) {
@@ -3171,7 +3231,7 @@ async function syncToGoogleCalendar(type: string, item: any, action: "UPSERT" | 
     if (!db.syncLogs) db.syncLogs = [];
     db.syncLogs.unshift(dryRunLog);
     if (db.syncLogs.length > 100) db.syncLogs.pop();
-    saveDatabase();
+    await saveDatabase();
     return;
   }
 
@@ -3271,10 +3331,10 @@ async function syncToGoogleCalendar(type: string, item: any, action: "UPSERT" | 
   if (db.syncLogs.length > 100) {
     db.syncLogs = db.syncLogs.slice(0, 100);
   }
-  saveDatabase();
+  await saveDatabase();
 }
 
-app.get("/api/google/settings", (req, res) => {
+app.get("/api/google/settings", async (req, res) => {
   res.json({
     settings: db.googleCalendarSettings || {
       syncEnabled: true,
@@ -3291,7 +3351,7 @@ app.get("/api/google/settings", (req, res) => {
   });
 });
 
-app.post("/api/google/settings", (req, res) => {
+app.post("/api/google/settings", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || (userObj.role !== "SUPER_ADMIN" && userObj.role !== "MANAGING_PARTNER")) {
@@ -3302,13 +3362,13 @@ app.post("/api/google/settings", (req, res) => {
     ...db.googleCalendarSettings,
     ...req.body
   };
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "GOOGLE_SYNC_SETTINGS_UPDATE", "SETTINGS", "Updated organization-wide Google Calendar sync properties.");
+  await logAction(operator, "GOOGLE_SYNC_SETTINGS_UPDATE", "SETTINGS", "Updated organization-wide Google Calendar sync properties.");
   res.json({ success: true, settings: db.googleCalendarSettings });
 });
 
-app.post("/api/google/connect", (req, res) => {
+app.post("/api/google/connect", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj) return res.status(401).json({ error: "User identity unverified" });
@@ -3330,9 +3390,9 @@ app.post("/api/google/connect", (req, res) => {
       lastSyncedAt: new Date().toISOString()
     };
     db.googleTokens.unshift(mockToken);
-    saveDatabase();
+    await saveDatabase();
 
-    logAction(operator, "GOOGLE_CALENDAR_CONNECT", "SETTINGS", `Connected Google Calendar account: ${mockToken.userEmail} (Simulated Auth)`);
+    await logAction(operator, "GOOGLE_CALENDAR_CONNECT", "SETTINGS", `Connected Google Calendar account: ${mockToken.userEmail} (Simulated Auth)`);
     return res.json({ success: true, account: mockToken, logs: db.syncLogs || [] });
   }
 
@@ -3349,15 +3409,15 @@ app.post("/api/google/connect", (req, res) => {
   res.json({ success: true, needsSetup: false });
 });
 
-app.post("/api/google/disconnect", (req, res) => {
+app.post("/api/google/disconnect", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const { userEmail } = req.body;
 
   if (!db.googleTokens) db.googleTokens = [];
   db.googleTokens = db.googleTokens.filter((x: any) => !(x.userId === operator && x.userEmail === userEmail));
-  saveDatabase();
+  await saveDatabase();
 
-  logAction(operator, "GOOGLE_CALENDAR_DISCONNECT", "SETTINGS", `Disconnected Google Calendar account: ${userEmail}`);
+  await logAction(operator, "GOOGLE_CALENDAR_DISCONNECT", "SETTINGS", `Disconnected Google Calendar account: ${userEmail}`);
   res.json({ success: true, accounts: db.googleTokens });
 });
 
@@ -3405,9 +3465,9 @@ app.post("/api/google/force-sync", async (req, res) => {
 
     if (!db.syncLogs) db.syncLogs = [];
     db.syncLogs.unshift(manualSyncLog);
-    saveDatabase();
+    await saveDatabase();
 
-    logAction(operator, "GOOGLE_CALENDAR_FORCE_SYNC", "SETTINGS", "Forced full-ledger synchronization with Google Calendar.");
+    await logAction(operator, "GOOGLE_CALENDAR_FORCE_SYNC", "SETTINGS", "Forced full-ledger synchronization with Google Calendar.");
     res.json({ success: true, logs: db.syncLogs });
   } catch (err: any) {
     console.error("Force sync failed:", err);
@@ -3415,7 +3475,7 @@ app.post("/api/google/force-sync", async (req, res) => {
   }
 });
 
-app.get("/api/google/oauth-url", (req, res) => {
+app.get("/api/google/oauth-url", async (req, res) => {
   const operator = (req.query.userId as string) || "usr_admin";
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId) {
@@ -3493,9 +3553,9 @@ app.get("/api/google/oauth-callback", async (req, res) => {
     };
 
     db.googleTokens.unshift(gToken);
-    saveDatabase();
+    await saveDatabase();
 
-    logAction(operator, "GOOGLE_CALENDAR_CONNECT", "SETTINGS", `Securely connected Google Calendar account: ${gToken.userEmail}`);
+    await logAction(operator, "GOOGLE_CALENDAR_CONNECT", "SETTINGS", `Securely connected Google Calendar account: ${gToken.userEmail}`);
 
     res.send(`
       <html>
@@ -3541,7 +3601,9 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // Static asset serving & Vite integration
 async function startServer() {
+  await ensureDbReady();
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -3555,14 +3617,20 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (req, res) => {
+    app.get("*", async (req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Kurumi Esendi Advocates System listening at http://0.0.0.0:${PORT}`);
-  });
+  if (!process.env.VERCEL) {
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`Kurumi Esendi Advocates System listening at http://0.0.0.0:${PORT}`);
+    });
+  }
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;
