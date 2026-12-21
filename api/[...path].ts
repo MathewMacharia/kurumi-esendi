@@ -1,3 +1,2 @@
-import app from "./server";
-
+import app from "./_app.mjs";
 export default app;
