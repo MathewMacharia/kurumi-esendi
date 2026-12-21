@@ -26,6 +26,17 @@ let dbReady: Promise<void> | null = null;
 
 app.use(express.json({ limit: "50mb" }));
 
+// Vercel rewrite sends nested /api paths to /api with the original path in a
+// query parameter so Express can dispatch them normally.
+app.use((req, _res, next) => {
+  const original = (req.query as any)?.original;
+  if (typeof original === "string" && original.startsWith("/api/")) {
+    const [pathname, search] = original.split("?");
+    req.url = pathname + (search ? "?" + search : "");
+  }
+  next();
+});
+
 // Ensure DB is ready for API requests (required for Vercel serverless cold starts)
 app.use("/api", async (_req, _res, next) => {
   try {
