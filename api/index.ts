@@ -67,58 +67,27 @@ function buildInitialData() {
     users: [
       {
         id: "usr_admin",
-        email: "admin@kurumiesendi.com",
-        name: "Kurumi Esendi",
+        email: "info@digitalmoran.africa",
+        name: "Digital Moran",
         role: "SUPER_ADMIN",
         status: "ACTIVE",
-        mfaEnabled: true,
+        mfaEnabled: false,
+        password: "1234",
         phone: "+254 711 000111",
-        barNumber: "LSK/2012/10492",
-        department: "Super Admin & Advocate",
+        department: "Super Admin",
         createdAt: new Date().toISOString()
       },
       {
         id: "usr_advocate",
-        email: "claire@kurumiesendi.com",
-        name: "Claire",
-        role: "LAWYER",
+        email: "admin@kurumiesendi.com",
+        name: "Kurumi Esendi",
+        role: "ADVOCATE",
         status: "ACTIVE",
         mfaEnabled: false,
+        password: "1234",
         phone: "+254 733 000333",
-        department: "Legal & Litigation",
-        createdAt: new Date().toISOString()
-      },
-      {
-        id: "usr_accountant",
-        email: "macharia@kurumiesendi.com",
-        name: "Macharia",
-        role: "ACCOUNTANT",
-        status: "ACTIVE",
-        mfaEnabled: false,
-        phone: "+254 766 000666",
-        department: "Finance & Accounting",
-        createdAt: new Date().toISOString()
-      },
-      {
-        id: "usr_receptionist",
-        email: "yvonne@kurumiesendi.com",
-        name: "Yvonne",
-        role: "RECEPTIONIST",
-        status: "ACTIVE",
-        mfaEnabled: false,
-        phone: "+254 744 000444",
-        department: "Front Desk & Reception",
-        createdAt: new Date().toISOString()
-      },
-      {
-        id: "usr_client",
-        email: "client@amanianagroltd.com",
-        name: "Amani Agro Ltd (Director)",
-        role: "CLIENT",
-        status: "ACTIVE",
-        mfaEnabled: false,
-        phone: "+254 700 999888",
-        department: "Client Access",
+        barNumber: "LSK/2012/10492",
+        department: "Admin & Advocate",
         createdAt: new Date().toISOString()
       }
     ],
@@ -146,7 +115,7 @@ function buildInitialData() {
           {
             id: "tl_1",
             title: "Petition Drafted",
-            description: "Initial Statement of Facts drafted by Lawyer Claire and reviewed by Super Admin & Advocate Kurumi Esendi.",
+            description: "Initial Statement of Facts drafted by the legal team and reviewed by Kurumi Esendi (Admin & Advocate).",
             timestamp: "2026-03-10T10:00:00Z",
             userId: "usr_advocate",
             userName: "Claire",
@@ -336,7 +305,7 @@ function buildInitialData() {
         caseId: "case_001",
         caseTitle: "Amani Agro Ltd vs. Kenya Revenue Authority",
         title: "Approve & Sign Final Written Submissions",
-        description: "Final Super Admin & Advocate review and execution prior to filing at the Tax Tribunal registry.",
+        description: "Final Super Admin review and execution prior to filing at the Tax Tribunal registry.",
         assignedToId: "usr_admin",
         assignedToName: "Kurumi Esendi",
         dueDate: "2026-06-15",
@@ -1350,7 +1319,7 @@ async function dispatchTaskAssignmentNotifications(task: any, assigner: any, rec
     body: [
       `Hello ${recipient.name},`,
       ``,
-      `Super Admin & Advocate ${assigner.name} has assigned a task to you on the Kurumi Esendi Advocates system:`,
+      `Super Admin ${assigner.name} has assigned a task to you on the Kurumi Esendi Advocates system:`,
       ``,
       `ΓÇó Task Title: ${task.title}`,
       `ΓÇó Case / Scope: ${task.caseTitle || "General / Other Directive"}`,
@@ -1922,7 +1891,7 @@ app.post("/api/tasks", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "usr_admin";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || (userObj.role !== "SUPER_ADMIN" && userObj.role !== "MANAGING_PARTNER" && userObj.role !== "LAWYER" && userObj.role !== "ADVOCATE")) {
-    return res.status(403).json({ error: "Access denied. Only Super Admin & Advocate or Lawyers can assign new tasks." });
+    return res.status(403).json({ error: "Access denied. Only the Super Admin, Admin & Advocate, or Lawyers can assign new tasks." });
   }
 
   const recipient = db.users.find((u: any) => u.id === req.body.assignedToId);
@@ -2149,7 +2118,7 @@ app.post("/api/documents/:id/sign", async (req, res) => {
   const operator = req.headers["x-user-id"] as string || "";
   const userObj = db.users.find((u: any) => u.id === operator);
   if (!userObj || userObj.role !== "SUPER_ADMIN") {
-    return res.status(403).json({ error: "Access denied. Only the Super Admin & Advocate can sign and stamp documents." });
+    return res.status(403).json({ error: "Access denied. Only the Super Admin can sign and stamp documents." });
   }
 
   const { placements, stampLabel, signedContentUrl } = req.body || {};

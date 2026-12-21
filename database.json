@@ -5,16 +5,28 @@
   "users": [
     {
       "id": "usr_admin",
-      "name": "Kurumi Esendi",
+      "email": "info@digitalmoran.africa",
+      "name": "Digital Moran",
       "role": "SUPER_ADMIN",
-      "email": "admin@kurumiesendi.com",
-      "phone": "+254 711 000111",
       "status": "ACTIVE",
-      "password": "secure-password",
+      "mfaEnabled": false,
+      "password": "1234",
+      "phone": "+254 711 000111",
+      "department": "Super Admin",
+      "createdAt": "2026-12-21T08:35:02.452Z"
+    },
+    {
+      "id": "usr_advocate",
+      "email": "admin@kurumiesendi.com",
+      "name": "Kurumi Esendi",
+      "role": "ADVOCATE",
+      "status": "ACTIVE",
+      "mfaEnabled": false,
+      "password": "1234",
+      "phone": "+254 733 000333",
       "barNumber": "LSK/2012/10492",
-      "createdAt": "2026-12-18T15:54:45.293Z",
-      "department": "Super Admin & Advocate",
-      "mfaEnabled": true
+      "department": "Admin & Advocate",
+      "createdAt": "2026-12-21T08:35:02.452Z"
     }
   ],
   "events": [],

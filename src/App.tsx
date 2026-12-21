@@ -66,7 +66,8 @@ import StaffAccessManager from './components/StaffAccessManager';
 
 const formatRoleLabel = (role?: string) => {
   if (!role) return "";
-  if (role === UserRole.SUPER_ADMIN) return "SUPER ADMIN & ADVOCATE";
+  if (role === UserRole.SUPER_ADMIN) return "SUPER ADMIN";
+  if (role === UserRole.ADVOCATE) return "ADMIN & ADVOCATE";
   if (role === UserRole.LAWYER) return "LAWYER";
   return role.replace("_", " ");
 };
@@ -606,10 +607,10 @@ export default function App() {
     }
   };
 
-  // Bypass Auth for demonstration roles
-  const selectDemoRole = (roleEmail: string) => {
-    setLoginEmail(roleEmail);
-    setLoginPassword('secure-password');
+  // Fill the primary super-admin credentials only.
+  const useSuperAdminCredentials = () => {
+    setLoginEmail('info@digitalmoran.africa');
+    setLoginPassword('1234');
   };
 
   const logout = () => {
@@ -1167,7 +1168,7 @@ Evidence Act (Cap 80), access and modifications are logged.
   // Open document directly into Super Admin interactive Signing & Stamping Studio
   const handleOpenDocForSigning = (doc: Document) => {
     if (currentUser?.role !== UserRole.SUPER_ADMIN) {
-      showDocNotice("error", "Access denied. Only the Super Admin & Advocate can sign and stamp documents.");
+      showDocNotice("error", "Access denied. Only the Super Admin can sign and stamp documents.");
       return;
     }
     setPreviewMode(doc.contentUrl ? "FILE" : "CERTIFICATE");
@@ -2482,46 +2483,16 @@ Evidence Act (Cap 80), access and modifications are logged.
               </button>
             </form>
 
-            {/* Quick Demo roles sheet */}
+            {/* Primary super-admin access only */}
             <div className="mt-10 pt-8 border-t border-slate-800/60">
-              <span className="block text-xs font-mono uppercase text-brand-gold/70 mb-4 tracking-wider">Fast Role-Switcher Demonstrations</span>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <button 
-                  onClick={() => selectDemoRole('admin@kurumiesendi.com')}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-900 border border-slate-850 rounded-lg text-left transition-colors col-span-2"
-                >
-                  <p className="font-semibold text-brand-gold">1. Super Admin & Advocate (Full Access)</p>
-                  <p className="text-[10px] text-slate-400">Kurumi Esendi — admin@kurumiesendi.com</p>
-                </button>
-                <button 
-                  onClick={() => selectDemoRole('claire@kurumiesendi.com')}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-900 border border-slate-850 rounded-lg text-left transition-colors"
-                >
-                  <p className="font-semibold text-brand-gold">2. Lawyer</p>
-                  <p className="text-[10px] text-slate-400">Claire</p>
-                </button>
-                <button 
-                  onClick={() => selectDemoRole('macharia@kurumiesendi.com')}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-900 border border-slate-850 rounded-lg text-left transition-colors"
-                >
-                  <p className="font-semibold text-brand-gold">3. Accountant</p>
-                  <p className="text-[10px] text-slate-400">Macharia</p>
-                </button>
-                <button 
-                  onClick={() => selectDemoRole('yvonne@kurumiesendi.com')}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-900 border border-slate-850 rounded-lg text-left transition-colors"
-                >
-                  <p className="font-semibold text-amber-300">4. Receptionist (Limited)</p>
-                  <p className="text-[10px] text-slate-400">Yvonne</p>
-                </button>
-                <button 
-                  onClick={() => selectDemoRole('client@amanianagroltd.com')}
-                  className="p-2.5 bg-slate-950 hover:bg-slate-900 border border-slate-850 rounded-lg text-left transition-colors"
-                >
-                  <p className="font-semibold text-white">5. Client Access</p>
-                  <p className="text-[10px] text-slate-400">Amani Agro Ltd</p>
-                </button>
-              </div>
+              <span className="block text-xs font-mono uppercase text-brand-gold/70 mb-4 tracking-wider">Super Admin Access</span>
+              <button
+                onClick={useSuperAdminCredentials}
+                className="w-full p-3 bg-slate-950 hover:bg-slate-900 border border-slate-850 rounded-lg text-left transition-colors"
+              >
+                <p className="font-semibold text-brand-gold">Digital Moran</p>
+                <p className="text-[10px] text-slate-400">info@digitalmoran.africa · 1234</p>
+              </button>
             </div>
           </div>
         </div>
@@ -9533,7 +9504,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                     <p className="text-xs text-slate-600 leading-relaxed mb-3">When a new litigation matter registers in the system, automatically dispatch:</p>
                     <ul className="text-xs space-y-1.5 text-slate-500 list-disc list-inside">
                       <li>Case precedent research & eKLR index assigned to <strong>Claire (Lawyer)</strong></li>
-                      <li>Statement of Facts & primary affidavits review assigned to <strong>Kurumi Esendi (Super Admin & Advocate)</strong></li>
+                      <li>Statement of Facts & primary affidavits review assigned to <strong>Kurumi Esendi (Admin & Advocate)</strong></li>
                       <li>Filing fee & retainer ledger preparation allocated to <strong>Macharia (Accountant)</strong></li>
                     </ul>
                   </div>
@@ -9803,7 +9774,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                 <span className="font-bold flex items-center gap-1.5 mb-1 text-brand-blue uppercase font-mono tracking-wider">
                   <Zap className="w-4 h-4 text-brand-gold shrink-0" /> Autonomous Rules trigger pre-empt:
                 </span>
-                <p>Registering this folder will instantly launch trigger action parameters matching **{newCaseData.category}** rules, generating automated action requests for the Super Admin & Advocate, Lawyers, and Accounting.</p>
+                <p>Registering this folder will instantly launch trigger action parameters matching **{newCaseData.category}** rules, generating automated action requests for the Super Admin, Admin & Advocate, Lawyers, and Accounting.</p>
               </div>
 
               <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
