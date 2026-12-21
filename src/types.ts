@@ -133,6 +133,8 @@ export interface DocumentPlacement {
   yPct: number;
   widthPct: number;
   heightPct: number;
+  signerId?: string;
+  signerName?: string;
 }
 
 export interface FirmSettings {
@@ -168,6 +170,28 @@ export interface Document {
   priority?: CasePriority;
   valueAmount?: number;
   courtName?: string;
+}
+
+export type SignatureRequestStatus = "PENDING" | "COMPLETED" | "CANCELLED" | "DECLINED" | "EXPIRED";
+
+export interface SignatureRequest {
+  id: string;
+  token: string;
+  documentId: string;
+  documentName: string;
+  requesterId: string;
+  requesterName: string;
+  signeeId: string;
+  signeeName: string;
+  signeeEmail: string;
+  status: SignatureRequestStatus;
+  message?: string;
+  signUrl: string;
+  createdAt: string;
+  expiresAt?: string;
+  signedAt?: string | null;
+  cancelledAt?: string;
+  document?: Document | null;
 }
 
 export interface CalendarEvent {

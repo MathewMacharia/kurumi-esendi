@@ -858,6 +858,14 @@ async function ensureRolePermissionsAndPasswords() {
     }
     return u;
   });
+  if (!Array.isArray(db.signatureRequests)) {
+    db.signatureRequests = [];
+    changed = true;
+  }
+  if (!Array.isArray(db.emailNotifications)) {
+    db.emailNotifications = [];
+    changed = true;
+  }
   if (changed) { await saveDatabase(); }
 }
 
@@ -2146,6 +2154,222 @@ app.post("/api/documents/:id/sign", async (req, res) => {
   const stampSummary = doc.stampLabel ? ` with "${doc.stampLabel}" stamp` : "";
   await logAction(operator, "DOCUMENT_SIGN", "DOCUMENT", `Super Admin ${userObj.name} manually placed signature/stamp${stampSummary} (${placements.length} placement${placements.length === 1 ? "" : "s"}) on: ${doc.name}`);
   res.json(doc);
+});
+
+// ---------------------------------------------------------------------------
+// Request-based signing (DocuSign-style)
+// A privileged user requests a signature; the named signee signs on request.
+// ---------------------------------------------------------------------------
+const SIGNATURE_REQUEST_ROLES = ["SUPER_ADMIN", "ADVOCATE", "MANAGING_PARTNER", "LAWYER", "PARALEGAL"];
+const APP_BASE_URL = process.env.APP_URL || "https://kurumi-esendi.vercel.app";
+
+const signatureRequestToken = () =>
+  `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+
+const canViewSignatureRequest = (request: any, user: any) =>
+  Boolean(user && (user.role === "SUPER_ADMIN" || request.signeeId === user.id || request.requesterId === user.id));
+
+app.post("/api/documents/:id/signature-requests", async (req, res) => {
+  const { id } = req.params;
+  const operator = req.headers["x-user-id"] as string || "";
+  const requester = db.users.find((u: any) => u.id === operator);
+  if (!requester || requester.status === "INACTIVE") {
+    return res.status(403).json({ error: "Your account is not authorized to request signatures." });
+  }
+  if (!SIGNATURE_REQUEST_ROLES.includes(requester.role)) {
+    return res.status(403).json({ error: "Only Super Admin, Admin & Advocate, or authorised legal staff can request signatures." });
+  }
+
+  const doc = db.documents.find((d: any) => d.id === id);
+  if (!doc) return res.status(404).json({ error: "Document not found." });
+
+  const signeeId = String(req.body?.signeeId || "");
+  const signee = db.users.find((u: any) => u.id === signeeId && u.status === "ACTIVE");
+  if (!signee) return res.status(400).json({ error: "Choose an active staff member to sign this document." });
+
+  const nowIso = new Date().toISOString();
+  const token = signatureRequestToken();
+  const signUrl = `${APP_BASE_URL}/sign/${token}`;
+  const message = String(req.body?.message || "").trim();
+
+  if (!Array.isArray(db.signatureRequests)) db.signatureRequests = [];
+  // Replace an older pending request for the same signee and document.
+  db.signatureRequests = db.signatureRequests.filter(
+    (r: any) => !(r.documentId === doc.id && r.signeeId === signee.id && r.status === "PENDING")
+  );
+
+  const request = {
+    id: "sigreq_" + Date.now(),
+    token,
+    documentId: doc.id,
+    documentName: doc.name,
+    requesterId: requester.id,
+    requesterName: requester.name,
+    signeeId: signee.id,
+    signeeName: signee.name,
+    signeeEmail: signee.email,
+    status: "PENDING",
+    message,
+    signUrl,
+    createdAt: nowIso,
+    expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+    signedAt: null
+  };
+  db.signatureRequests.unshift(request);
+
+  if (!Array.isArray(db.emailNotifications)) db.emailNotifications = [];
+  const notificationId = "notif_sig_" + Date.now();
+  db.emailNotifications.unshift({
+    id: notificationId,
+    taskId: request.id,
+    taskTitle: `Signature requested: ${doc.name}`,
+    recipientId: signee.id,
+    recipientName: signee.name,
+    recipientEmail: signee.email,
+    senderName: requester.name,
+    subject: `[Kurumi Esendi Advocates] Signature Requested: ${doc.name}`,
+    body: [
+      `Hello ${signee.name},`,
+      ``,
+      `${requester.name} has requested your electronic signature on "${doc.name}".`,
+      message ? `` : null,
+      message || null,
+      ``,
+      `Open the Document Vault or use this direct signing link:`,
+      signUrl,
+      ``,
+      `Sign in with your staff credentials to review and sign the document.`
+    ].filter((line) => line !== null).join("\n"),
+    deliveryChannel: smtpTransporter ? "SMTP_EMAIL" : "SYSTEM_EMAIL_DISPATCH",
+    status: smtpTransporter ? "PENDING_SMTP" : "DELIVERED_TO_INBOX",
+    sentAt: nowIso
+  });
+
+  await saveDatabase();
+  await logAction(requester.id, "SIGNATURE_REQUESTED", "DOCUMENT", `${requester.name} requested ${signee.name}'s signature on: ${doc.name}`);
+
+  if (smtpTransporter && signee.email) {
+    smtpTransporter.sendMail({
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to: signee.email,
+      subject: `[Kurumi Esendi Advocates] Signature Requested: ${doc.name}`,
+      text: `${requester.name} requested your signature on "${doc.name}".\n\nSign in and open: ${signUrl}`
+    }).catch((e: any) => console.error("Signature request email failed:", e?.message || e));
+  }
+
+  res.status(201).json({ ...request, document: doc, signUrl });
+});
+
+app.get("/api/signature-requests", async (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "";
+  const user = db.users.find((u: any) => u.id === operator);
+  if (!user) return res.status(401).json({ error: "Authentication required." });
+
+  const requests = (Array.isArray(db.signatureRequests) ? db.signatureRequests : [])
+    .filter((r: any) => canViewSignatureRequest(r, user))
+    .map((r: any) => ({
+      ...r,
+      document: db.documents.find((d: any) => d.id === r.documentId) || null
+    }));
+  res.json(requests);
+});
+
+app.get("/api/signature-requests/token/:token", async (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "";
+  const user = db.users.find((u: any) => u.id === operator);
+  if (!user) return res.status(401).json({ error: "Sign in to review this signature request." });
+
+  const request = (Array.isArray(db.signatureRequests) ? db.signatureRequests : [])
+    .find((r: any) => r.token === req.params.token);
+  if (!request) return res.status(404).json({ error: "Signature request not found." });
+  if (!canViewSignatureRequest(request, user)) {
+    return res.status(403).json({ error: "This signature request was not addressed to you." });
+  }
+
+  res.json({ ...request, document: db.documents.find((d: any) => d.id === request.documentId) || null });
+});
+
+app.post("/api/signature-requests/:id/cancel", async (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "";
+  const user = db.users.find((u: any) => u.id === operator);
+  const request = (Array.isArray(db.signatureRequests) ? db.signatureRequests : [])
+    .find((r: any) => r.id === req.params.id);
+  if (!request) return res.status(404).json({ error: "Signature request not found." });
+  if (!user || (user.role !== "SUPER_ADMIN" && request.requesterId !== user.id)) {
+    return res.status(403).json({ error: "Only the requester or Super Admin can cancel this signature request." });
+  }
+  if (request.status !== "PENDING") {
+    return res.status(400).json({ error: "Only pending requests can be cancelled." });
+  }
+
+  request.status = "CANCELLED";
+  request.cancelledAt = new Date().toISOString();
+  await saveDatabase();
+  await logAction(operator, "SIGNATURE_REQUEST_CANCELLED", "DOCUMENT", `${user.name} cancelled the signature request for: ${request.documentName}`);
+  res.json(request);
+});
+
+app.post("/api/signature-requests/token/:token/sign", async (req, res) => {
+  const operator = req.headers["x-user-id"] as string || "";
+  const signer = db.users.find((u: any) => u.id === operator);
+  if (!signer || signer.status === "INACTIVE") {
+    return res.status(403).json({ error: "Sign in with an active staff account to sign this document." });
+  }
+
+  const request = (Array.isArray(db.signatureRequests) ? db.signatureRequests : [])
+    .find((r: any) => r.token === req.params.token);
+  if (!request) return res.status(404).json({ error: "Signature request not found." });
+  if (request.signeeId !== signer.id) {
+    return res.status(403).json({ error: "This signature request was addressed to a different staff member." });
+  }
+  if (request.status !== "PENDING") {
+    return res.status(409).json({ error: `This signature request is already ${String(request.status).toLowerCase()}.` });
+  }
+
+  const doc = db.documents.find((d: any) => d.id === request.documentId);
+  if (!doc) return res.status(404).json({ error: "The requested document no longer exists in the vault." });
+
+  const { placements, signedContentUrl } = req.body || {};
+  if (!Array.isArray(placements) || placements.length === 0) {
+    return res.status(400).json({ error: "Place your signature on the document before submitting." });
+  }
+  const signaturePlacements = placements.filter((p: any) => p?.kind === "SIGNATURE");
+  if (signaturePlacements.length === 0) {
+    return res.status(400).json({ error: "This request requires your electronic signature." });
+  }
+  const hasNonPngPlacement = signaturePlacements.some(
+    (p: any) => typeof p?.imageUrl === "string" && p.imageUrl.trim() !== "" && !p.imageUrl.startsWith("data:image/png")
+  );
+  if (hasNonPngPlacement) {
+    return res.status(400).json({ error: "Only PNG (.png) signature images are accepted." });
+  }
+
+  const nowIso = new Date().toISOString();
+  const existingPlacements = Array.isArray(doc.placements) ? doc.placements : [];
+  const preserved = existingPlacements.filter((p: any) => p?.signerId !== signer.id);
+  const signedPlacements = signaturePlacements.map((p: any) => ({
+    ...p,
+    kind: "SIGNATURE",
+    signerId: signer.id,
+    signerName: signer.name,
+    label: `${signer.name} Signature`
+  }));
+
+  doc.placements = [...preserved, ...signedPlacements];
+  if (typeof signedContentUrl === "string" && signedContentUrl) doc.signedContentUrl = signedContentUrl;
+  doc.digitalSignedBy = signer.name;
+  doc.digitalSignedAt = nowIso;
+  doc.version = Number(doc.version || 1) + 1;
+
+  request.status = "COMPLETED";
+  request.signedAt = nowIso;
+  request.placements = signedPlacements;
+  if (typeof signedContentUrl === "string" && signedContentUrl) request.signedContentUrl = signedContentUrl;
+
+  await saveDatabase();
+  await logAction(signer.id, "DOCUMENT_SIGN_REQUEST", "DOCUMENT", `${signer.name} electronically signed the requested document: ${doc.name}`);
+
+  res.json({ request, document: doc });
 });
 
 app.delete("/api/documents/:id", async (req, res) => {

@@ -59,7 +59,7 @@ import {
   Check,
   CheckCheck
 } from 'lucide-react';
-import { User, UserRole, Case, Task, Document, CalendarEvent, ScheduleAlert, Invoice, AuditLog, SecureMessage, EmailNotification, LeaveRequest, LeaveType, LeaveStatus, ClientProfile, ClientDocument, ClientDocumentType, FirmSettings, StampPreset, ModuleKey, RolePermissions } from './types';
+import { User, UserRole, Case, Task, Document, CalendarEvent, ScheduleAlert, Invoice, AuditLog, SecureMessage, EmailNotification, LeaveRequest, LeaveType, LeaveStatus, ClientProfile, ClientDocument, ClientDocumentType, FirmSettings, StampPreset, ModuleKey, RolePermissions, SignatureRequest } from './types';
 import { canAccessModule, normalizeRolePermissions } from './permissions';
 import { DocumentSignerModal } from './components/DocumentSignerModal';
 import StaffAccessManager from './components/StaffAccessManager';
@@ -156,6 +156,19 @@ export default function App() {
   });
   const [viewingDoc, setViewingDoc] = useState<Document | null>(null);
   const [viewingDocSigningMode, setViewingDocSigningMode] = useState<boolean>(false);
+  const [signatureRequests, setSignatureRequests] = useState<SignatureRequest[]>([]);
+  const [signatureRequestForSigning, setSignatureRequestForSigning] = useState<SignatureRequest | null>(null);
+  const [requestSignatureDoc, setRequestSignatureDoc] = useState<Document | null>(null);
+  const [signatureSigneeId, setSignatureSigneeId] = useState<string>("");
+  const [signatureRequestMessage, setSignatureRequestMessage] = useState<string>("");
+  const [requestSignatureBusy, setRequestSignatureBusy] = useState<boolean>(false);
+  const [pendingSignToken, setPendingSignToken] = useState<string | null>(() => {
+    try {
+      return window.location.pathname.match(/^\/sign\/([^/]+)\/?$/)?.[1] || null;
+    } catch {
+      return null;
+    }
+  });
   const [vaultStampLabelDraft, setVaultStampLabelDraft] = useState<string>("RECEIVED");
   const [vaultCustomStampDraft, setVaultCustomStampDraft] = useState<string>("");
   const [selectedUploadFile, setSelectedUploadFile] = useState<File | null>(null);
@@ -444,7 +457,8 @@ export default function App() {
         resEmailNotifs,
         resScheduleAlerts,
         resGoogle,
-        resPermissions
+        resPermissions,
+        resSignatureRequests
       ] = await Promise.all([
         safeFetchJson<User[]>('/api/users'),
         safeFetchJson<Case[]>('/api/cases', { headers: h }),
@@ -462,7 +476,8 @@ export default function App() {
         safeFetchJson<EmailNotification[]>('/api/email-notifications', { headers: h }),
         safeFetchJson<ScheduleAlert[]>('/api/schedule-alerts', { headers: h }),
         safeFetchJson<any>('/api/google/settings', { headers: h }),
-        safeFetchJson<RolePermissions>('/api/role-permissions', { headers: h })
+        safeFetchJson<RolePermissions>('/api/role-permissions', { headers: h }),
+        safeFetchJson<SignatureRequest[]>('/api/signature-requests', { headers: h })
       ]);
 
       if (resUsers.ok) setUsers(Array.isArray(resUsers.data) ? resUsers.data : []);
@@ -493,6 +508,7 @@ export default function App() {
       if (resClientDocs.ok) setClientDocuments(Array.isArray(resClientDocs.data) ? resClientDocs.data : []);
       if (resEmailNotifs.ok) setEmailNotifications(Array.isArray(resEmailNotifs.data) ? resEmailNotifs.data : []);
       if (resScheduleAlerts.ok) setScheduleAlerts(Array.isArray(resScheduleAlerts.data) ? resScheduleAlerts.data : []);
+      if (resSignatureRequests.ok) setSignatureRequests(Array.isArray(resSignatureRequests.data) ? resSignatureRequests.data : []);
 
       if (resSettings.ok && resSettings.data && typeof resSettings.data === 'object') {
         setFirmSettings({
@@ -1165,6 +1181,102 @@ Evidence Act (Cap 80), access and modifications are logged.
 ----------------------------------------------------------`;
   };
 
+  // Request-based signing (DocuSign-style workflow)
+  const canRequestSignature = Boolean(
+    currentUser &&
+    [UserRole.SUPER_ADMIN, UserRole.ADVOCATE, UserRole.MANAGING_PARTNER, UserRole.LAWYER, UserRole.PARALEGAL].includes(currentUser.role)
+  );
+
+  const pendingRequestForDoc = (doc: Document) =>
+    signatureRequests.find(r => r.documentId === doc.id && r.signeeId === currentUser?.id && r.status === "PENDING");
+
+  const requestSignatureForDoc = (doc: Document) => {
+    const firstActive = users.find(u => u.status === "ACTIVE" && u.id !== currentUser?.id);
+    setRequestSignatureDoc(doc);
+    setSignatureSigneeId(firstActive?.id || "");
+    setSignatureRequestMessage("");
+  };
+
+  const handleSendSignatureRequest = async () => {
+    if (!requestSignatureDoc || !signatureSigneeId || !currentUser) return;
+    setRequestSignatureBusy(true);
+    try {
+      const res = await fetch(`/api/documents/${requestSignatureDoc.id}/signature-requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-user-id": currentUser.id },
+        body: JSON.stringify({ signeeId: signatureSigneeId, message: signatureRequestMessage })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showDocNotice("error", data.error || "Unable to send the signature request.");
+        return;
+      }
+      showDocNotice("success", `Signature request sent to ${data.signeeName || "the selected signee"}.`);
+      setRequestSignatureDoc(null);
+      systemInitLoad();
+    } catch {
+      showDocNotice("error", "Network error while sending the signature request.");
+    } finally {
+      setRequestSignatureBusy(false);
+    }
+  };
+
+  const handleOpenSignatureRequest = (request: SignatureRequest) => {
+    const doc = request.document || documents.find(d => d.id === request.documentId);
+    if (!doc) {
+      showDocNotice("error", "The document for this signature request is no longer available.");
+      return;
+    }
+    setPreviewMode(doc.contentUrl ? "FILE" : "CERTIFICATE");
+    setSignatureRequestForSigning(request);
+    setViewingDocSigningMode(true);
+    setViewingDoc(doc);
+  };
+
+  const handleCancelSignatureRequest = async (request: SignatureRequest) => {
+    if (!currentUser) return;
+    try {
+      const res = await fetch(`/api/signature-requests/${request.id}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-user-id": currentUser.id }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showDocNotice("error", data.error || "Unable to cancel the signature request.");
+        return;
+      }
+      showDocNotice("success", "Signature request cancelled.");
+      systemInitLoad();
+    } catch {
+      showDocNotice("error", "Network error while cancelling the signature request.");
+    }
+  };
+
+  // Open a direct signing link (/sign/<token>) after the signee is authenticated.
+  useEffect(() => {
+    if (!currentUser || !pendingSignToken) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`/api/signature-requests/token/${encodeURIComponent(pendingSignToken)}`, {
+          headers: { 'x-user-id': currentUser.id }
+        });
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (!res.ok || !data.document) {
+          showDocNotice("error", data.error || "This signing link is invalid or the document is no longer available.");
+        } else {
+          handleOpenSignatureRequest(data as SignatureRequest);
+        }
+        setPendingSignToken(null);
+        try { window.history.replaceState({}, "", "/"); } catch {}
+      } catch {
+        if (!cancelled) showDocNotice("error", "Network error while opening the signature request.");
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [currentUser, pendingSignToken]);
+
   // Open document directly into Super Admin interactive Signing & Stamping Studio
   const handleOpenDocForSigning = (doc: Document) => {
     if (currentUser?.role !== UserRole.SUPER_ADMIN) {
@@ -1172,6 +1284,7 @@ Evidence Act (Cap 80), access and modifications are logged.
       return;
     }
     setPreviewMode(doc.contentUrl ? "FILE" : "CERTIFICATE");
+    setSignatureRequestForSigning(null);
     setViewingDocSigningMode(true);
     setViewingDoc(doc);
   };
@@ -1201,6 +1314,7 @@ Evidence Act (Cap 80), access and modifications are logged.
 
   const handleLogOpen = async (doc: Document) => {
     setPreviewMode(doc.contentUrl ? "FILE" : "CERTIFICATE");
+    setSignatureRequestForSigning(null);
     setViewingDocSigningMode(false);
     setViewingDoc(doc);
     if (!currentUser) return;
@@ -2997,6 +3111,32 @@ Evidence Act (Cap 80), access and modifications are logged.
     );
   };
 
+  const renderSignatureRequestActions = (doc: Document) => {
+    const myPendingRequest = pendingRequestForDoc(doc);
+    return (
+      <>
+        {myPendingRequest && (
+          <button
+            onClick={() => handleOpenSignatureRequest(myPendingRequest)}
+            title="Open your requested signature"
+            className="px-2.5 py-1 bg-sky-600 hover:bg-sky-700 text-white rounded text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
+          >
+            <FileSignature className="w-3 h-3" /> Sign Request
+          </button>
+        )}
+        {canRequestSignature && (
+          <button
+            onClick={() => requestSignatureForDoc(doc)}
+            title="Request a signature from a staff member"
+            className="px-2.5 py-1 bg-white border border-brand-gold/40 text-brand-blue hover:bg-brand-gold/10 rounded text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
+          >
+            <Send className="w-3 h-3" /> Request Signature
+          </button>
+        )}
+      </>
+    );
+  };
+
   return (
     <div id="application-layout" className="min-h-screen flex text-slate-900 bg-slate-100 font-sans">
       
@@ -3379,12 +3519,15 @@ Evidence Act (Cap 80), access and modifications are logged.
               const myUnreadMessages = messages.filter(m => m.receiverId === currentUser.id && !m.isRead);
               const myUnreadEmails = emailNotifications.filter(e => e.recipientId === currentUser.id && !e.openedAt);
               const myAllEmails = emailNotifications.filter(e => e.recipientId === currentUser.id);
+              const myPendingSignatureRequests = signatureRequests.filter(r => r.signeeId === currentUser.id && r.status === "PENDING");
               const superAdminTrackedTasks = currentUser.role === UserRole.SUPER_ADMIN
                 ? tasks.filter(t => t.assignedById === currentUser.id || Boolean(t.notificationSentAt)).slice().sort((a, b) => new Date(b.notificationSentAt || b.createdAt || 0).getTime() - new Date(a.notificationSentAt || a.createdAt || 0).getTime())
                 : [];
-              const staffNotifCount = unreadTasksNotification.length + myUnreadEmails.length + myUnreadMessages.filter(m => m.messageType !== "TASK_ALERT").length;
+              const staffNotifCount = unreadTasksNotification.length + myUnreadEmails.length + myUnreadMessages.filter(m => m.messageType !== "TASK_ALERT").length + myPendingSignatureRequests.length;
               const adminSeenPendingCount = superAdminTrackedTasks.filter(t => !t.seenByAssignee).length;
-              const badgeCount = currentUser.role === UserRole.SUPER_ADMIN ? adminSeenPendingCount : staffNotifCount;
+              const badgeCount = currentUser.role === UserRole.SUPER_ADMIN
+                ? adminSeenPendingCount + myPendingSignatureRequests.length
+                : staffNotifCount;
 
               return (
                 <div className="relative">
@@ -3424,6 +3567,30 @@ Evidence Act (Cap 80), access and modifications are logged.
                       </div>
 
                       <div className="max-h-[400px] overflow-y-auto divide-y divide-slate-100 text-xs">
+                        {myPendingSignatureRequests.length > 0 && (
+                          <div className="p-3 bg-sky-50 space-y-2">
+                            <span className="block font-mono text-[9px] font-bold uppercase text-sky-800">
+                              Signature Requests For You ({myPendingSignatureRequests.length})
+                            </span>
+                            {myPendingSignatureRequests.map(req => (
+                              <button
+                                key={req.id}
+                                onClick={() => {
+                                  handleOpenSignatureRequest(req);
+                                  setNotifBellOpen(false);
+                                }}
+                                className="w-full text-left p-2 bg-white hover:bg-sky-50 border border-sky-200 rounded-lg flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <div className="min-w-0">
+                                  <strong className="text-brand-blue font-bold block truncate">{req.documentName}</strong>
+                                  <span className="text-[10px] text-slate-500">Requested by {req.requesterName}</span>
+                                </div>
+                                <FileSignature className="w-4 h-4 text-sky-700 shrink-0" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
                         {currentUser.role === UserRole.SUPER_ADMIN ? (
                           <>
                             <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[10px] font-mono">
@@ -4766,7 +4933,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                                 </p>
                               </div>
                               <button
-                                onClick={() => { setPreviewMode("FILE"); setViewingDoc(doc); }}
+                                onClick={() => { setPreviewMode("FILE"); setSignatureRequestForSigning(null); setViewingDocSigningMode(false); setViewingDoc(doc); }}
                                 className="px-2.5 py-1 bg-white border border-slate-200 hover:border-brand-gold rounded text-[10.5px] font-semibold text-brand-blue shrink-0 cursor-pointer"
                               >
                                 View
@@ -4859,7 +5026,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                                       </p>
                                     </div>
                                     <button
-                                      onClick={() => { setPreviewMode("FILE"); setViewingDoc(doc); }}
+                                      onClick={() => { setPreviewMode("FILE"); setSignatureRequestForSigning(null); setViewingDocSigningMode(false); setViewingDoc(doc); }}
                                       className="px-3 py-1 bg-brand-blue text-white rounded text-[11px] font-semibold cursor-pointer shrink-0"
                                     >
                                       Preview
@@ -5501,6 +5668,79 @@ Evidence Act (Cap 80), access and modifications are logged.
                   </div>
                 )}
 
+                {/* Request-based electronic signing queue */}
+                {(() => {
+                  const myRequests = signatureRequests.filter(r => r.signeeId === currentUser?.id && r.status === "PENDING");
+                  const sentRequests = signatureRequests.filter(r => r.requesterId === currentUser?.id).slice(0, 8);
+                  if (myRequests.length === 0 && sentRequests.length === 0) return null;
+                  return (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      {myRequests.length > 0 && (
+                        <div className="p-4 rounded-xl border border-sky-200 bg-sky-50/70 space-y-2">
+                          <div className="flex items-center gap-2 text-sky-900 font-bold text-xs">
+                            <FileSignature className="w-4 h-4 text-sky-700" />
+                            <span>Signature Requests For You ({myRequests.length})</span>
+                          </div>
+                          <div className="space-y-2 max-h-52 overflow-y-auto pr-1 no-scrollbar">
+                            {myRequests.map(req => (
+                              <div key={req.id} className="p-2.5 bg-white border border-sky-100 rounded-lg flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-brand-blue truncate">{req.documentName}</p>
+                                  <p className="text-[10px] text-slate-500 truncate">
+                                    Requested by {req.requesterName}{req.message ? ` • ${req.message}` : ""}
+                                  </p>
+                                </div>
+                                <button
+                                  onClick={() => handleOpenSignatureRequest(req)}
+                                  className="px-2.5 py-1 bg-brand-blue text-brand-gold rounded text-[10.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                                >
+                                  <FileSignature className="w-3 h-3" /> Review &amp; Sign
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {sentRequests.length > 0 && (
+                        <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-2">
+                          <div className="flex items-center gap-2 text-brand-blue font-bold text-xs">
+                            <Send className="w-4 h-4 text-brand-gold" />
+                            <span>Signature Requests You Sent ({sentRequests.length})</span>
+                          </div>
+                          <div className="space-y-2 max-h-52 overflow-y-auto pr-1 no-scrollbar">
+                            {sentRequests.map(req => (
+                              <div key={req.id} className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-brand-blue truncate">{req.documentName}</p>
+                                  <p className="text-[10px] text-slate-500 truncate">
+                                    To {req.signeeName} • <span className={req.status === "PENDING" ? "text-amber-700" : "text-emerald-700"}>{req.status}</span>
+                                  </p>
+                                </div>
+                                {req.status === "PENDING" ? (
+                                  <button
+                                    onClick={() => handleCancelSignatureRequest(req)}
+                                    className="px-2 py-1 bg-white border border-slate-200 text-slate-600 rounded text-[10px] font-semibold shrink-0 cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={() => handleOpenSignatureRequest(req)}
+                                    className="px-2 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded text-[10px] font-semibold shrink-0 cursor-pointer"
+                                  >
+                                    View
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Collapsible Super Admin Seal & Signature Console */}
                 {showVaultSealPanel && renderAdminStampAndSignatureCard()}
 
@@ -5798,14 +6038,17 @@ Evidence Act (Cap 80), access and modifications are logged.
                             ) : (
                               <div className="p-2 bg-amber-50/50 border border-amber-200/70 text-amber-800 rounded-lg text-[10.5px] flex items-center justify-between gap-2">
                                 <span>Awaiting Super Admin signature</span>
-                                {canSignDocs && (
-                                  <button
-                                    onClick={() => handleOpenDocForSigning(doc)}
-                                    className="px-2.5 py-1 bg-brand-blue hover:bg-brand-blue/90 text-brand-gold rounded text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
-                                  >
-                                    <FileSignature className="w-3 h-3" /> Sign &amp; Stamp
-                                  </button>
-                                )}
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {renderSignatureRequestActions(doc)}
+                                  {canSignDocs && (
+                                    <button
+                                      onClick={() => handleOpenDocForSigning(doc)}
+                                      className="px-2.5 py-1 bg-brand-blue hover:bg-brand-blue/90 text-brand-gold rounded text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                                    >
+                                      <FileSignature className="w-3 h-3" /> Sign &amp; Stamp
+                                    </button>
+                                  )}
+                                </div>
                               </div>
                             )}
 
@@ -5967,6 +6210,7 @@ Evidence Act (Cap 80), access and modifications are logged.
                                     >
                                       <Download className="w-3 h-3" /> {doc.signedContentUrl ? "Signed Copy" : "Download"}
                                     </a>
+                                    {renderSignatureRequestActions(doc)}
                                     {canSignDocs && (
                                       <button
                                         onClick={() => handleOpenDocForSigning(doc)}
@@ -9797,17 +10041,102 @@ Evidence Act (Cap 80), access and modifications are logged.
         </div>
       )}
 
+      {/* Request Signature Modal */}
+      {requestSignatureDoc && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-xs z-[65] flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg overflow-hidden font-sans">
+            <div className="px-5 py-4 bg-brand-blue text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Send className="w-4 h-4 text-brand-gold shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold truncate">Request Electronic Signature</h3>
+                  <p className="text-[10px] text-slate-300 truncate">{requestSignatureDoc.name}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setRequestSignatureDoc(null)}
+                className="p-1 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div>
+                <label className="block text-[10px] font-mono uppercase text-slate-500 mb-1.5">Signee</label>
+                <select
+                  value={signatureSigneeId}
+                  onChange={(e) => setSignatureSigneeId(e.target.value)}
+                  className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-brand-blue outline-none focus:ring-2 focus:ring-brand-gold cursor-pointer"
+                >
+                  <option value="">Select a staff member...</option>
+                  {users.filter(u => u.status === "ACTIVE").map(u => (
+                    <option key={u.id} value={u.id}>
+                      {u.name} — {u.role.replace("_", " ")} ({u.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-mono uppercase text-slate-500 mb-1.5">
+                  Message to signee (optional)
+                </label>
+                <textarea
+                  value={signatureRequestMessage}
+                  onChange={(e) => setSignatureRequestMessage(e.target.value)}
+                  rows={3}
+                  placeholder="Please review and sign at your earliest convenience."
+                  className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:ring-2 focus:ring-brand-gold resize-none"
+                />
+              </div>
+
+              <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg text-[11px] text-sky-900 leading-relaxed">
+                The signee will receive an in-app notification and a direct signing link. They must sign in with their own staff credentials before they can sign.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  onClick={() => setRequestSignatureDoc(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSendSignatureRequest}
+                  disabled={!signatureSigneeId || requestSignatureBusy}
+                  className="px-4 py-2 bg-brand-blue hover:bg-brand-blue/90 text-brand-gold font-bold rounded text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {requestSignatureBusy ? "Sending..." : "Send Signature Request"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Interactive Document Viewer & Super Admin Signing Studio */}
       {viewingDoc && (
         <DocumentSignerModal
+          key={`${viewingDoc.id}-${signatureRequestForSigning?.id || "direct"}`}
           doc={viewingDoc}
           currentUser={currentUser}
           firmSettings={firmSettings}
           onUpdateFirmSettings={handleUpdateFirmSettings}
           initialSigningMode={viewingDocSigningMode}
+          signatureRequest={signatureRequestForSigning}
+          onSignatureRequestSigned={(updatedDoc, request) => {
+            setViewingDoc(updatedDoc);
+            setDocuments(prev => prev.map(d => (d.id === updatedDoc.id ? updatedDoc : d)));
+            setSignatureRequestForSigning(null);
+            showDocNotice("success", `Your signature was submitted for "${updatedDoc.name}" (${request.status}).`);
+            systemInitLoad();
+          }}
           onClose={() => {
             setViewingDoc(null);
             setViewingDocSigningMode(false);
+            setSignatureRequestForSigning(null);
           }}
           onSaved={(updatedDoc) => {
             setViewingDoc(updatedDoc);
